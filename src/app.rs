@@ -2054,6 +2054,22 @@ fn version_label() -> String {
 
 /// Ouvre un dossier ou une adresse avec l'application par défaut.
 pub(crate) fn open_path(target: &str) {
-    let cmd = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    let _ = std::process::Command::new(cmd).arg(target).spawn();
+    // Windows : ShellExecute ouvre le navigateur par défaut pour une adresse web
+    // (explorer.exe comprend mal les adresses longues avec « ? » et « & »).
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, PCWSTR, w};
+        let t = HSTRING::from(target);
+        let r = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        if r.0 as isize <= 32 {
+            log::warn!("Ouverture impossible ({}) : {target}", r.0 as isize);
+            let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
