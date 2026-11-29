@@ -50,6 +50,8 @@ pub struct Output {
     video_tx: Option<Sender<Arc<Vec<u8>>>>,
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Multistream intégré : un relais par plateforme.
+    pub relays: Option<Arc<crate::relay::Hub>>,
 }
 
 /// FFmpeg : à côté de l'application, sinon celui du système.
@@ -67,6 +69,10 @@ pub fn ffmpeg_path() -> PathBuf {
         }
     }
     PathBuf::from(name)
+}
+
+pub fn ffmpeg_command() -> Command {
+    command()
 }
 
 fn command() -> Command {
@@ -173,6 +179,39 @@ impl Output {
         } else {
             None
         };
+        // Multistream intégré : FFmpeg encode une fois et envoie le flux à MyStream, qui le relaie.
+        let mut relays = None;
+        let mut secrets: Vec<String> = Vec::new();
+        let multi_target = if kind == Kind::Stream && s.stream.service == "multi" {
+            let mut dests = s.multistream.destinations.clone();
+            for d in dests.iter_mut().filter(|d| d.enabled && d.platform == "twitch" && d.key.trim().is_empty()) {
+                if let Ok(k) = crate::accounts::twitch_stream_key() {
+                    d.key = k; // clé lue sur le compte Twitch connecté
+                }
+            }
+            // Kick change de serveur et de clé : avec le compte connecté, on prend toujours les actuels.
+            if crate::accounts::account("kick").connected() {
+                for d in dests.iter_mut().filter(|d| d.enabled && d.platform == "kick") {
+                    match crate::accounts::kick_ingest() {
+                        Ok((url, key)) => (d.server, d.key) = (url, key),
+                        Err(e) => log::warn!("Kick : {e} (serveur et clé saisis utilisés)"),
+                    }
+                }
+            }
+            let ready: Vec<_> = dests.into_iter().filter(|d| d.ready()).collect();
+            if ready.is_empty() {
+                return Err(anyhow!("Aucune plateforme prête : activez au moins une destination avec son serveur et sa clé (Paramètres > Multistream)."));
+            }
+            secrets = ready.iter().map(|d| d.key.trim().to_string()).collect();
+            let names: Vec<String> = ready.iter().map(|d| d.label()).collect();
+            let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le multistream")?;
+            let port = listener.local_addr()?.port();
+            relays = Some(Arc::new(crate::relay::Hub::start(listener, ready)));
+            log::info!("Multistream vers : {}", names.join(", "));
+            Some(format!("tcp://127.0.0.1:{port}"))
+        } else {
+            None
+        };
         let list = encoders();
         let wanted = &s.stream.encoder;
         let encoder = if wanted != "auto" && list.contains(wanted) { wanted.clone() } else { list[0].clone() };
@@ -196,7 +235,7 @@ impl Output {
         let (target, file) = match kind {
             Kind::Stream => {
                 args.extend(video_args(&encoder, s.stream.video_bitrate, fps, &s.stream.preset));
-                match target {
+                match target.or(multi_target) {
                     Some(url) => (url, None),
                     None => {
                         if s.stream.server.trim().is_empty() || s.stream.key.trim().is_empty() {
@@ -244,7 +283,7 @@ impl Output {
             .map(String::from),
         );
         match kind {
-            Kind::Stream => args.extend(["-f", "flv"].into_iter().map(String::from)),
+            Kind::Stream => args.extend(["-flvflags", "no_duration_filesize", "-f", "flv"].into_iter().map(String::from)),
             Kind::Record if file.as_ref().is_some_and(|f| f.extension().is_some_and(|e| e == "mp4")) => {
                 args.extend(["-movflags", "+faststart"].into_iter().map(String::from))
             }
@@ -324,8 +363,11 @@ impl Output {
         if !secret.is_empty() {
             line = line.replace(&secret, "***"); // jamais la clé de stream dans le journal
         }
+        for k in secrets.iter().filter(|k| !k.is_empty()) {
+            line = line.replace(k.as_str(), "***");
+        }
         log::info!("{} démarré ({encoder}) : {line}", kind.label());
-        Ok(Self { kind, encoder, file, started: Instant::now(), stats, video_tx: Some(video_tx), child, audio_stop })
+        Ok(Self { kind, encoder, file, started: Instant::now(), stats, video_tx: Some(video_tx), child, audio_stop, relays })
     }
 
     /// Envoie une image NV12 ; renvoie false si FFmpeg est en retard (image perdue).
@@ -342,17 +384,26 @@ impl Output {
         self.video_tx.take();
         self.audio_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let child = self.child.clone();
+        let relays = self.relays.take();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
                 if let Ok(Some(_)) = child.lock().try_wait() {
-                    return;
+                    break;
                 }
                 if Instant::now() > deadline {
                     let _ = child.lock().kill();
-                    return;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+            // Les relais finissent d'envoyer puis ferment ; au-delà de 6 s, arrêt forcé.
+            if let Some(h) = relays {
+                let end = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < end && h.statuses().iter().any(|s| s.state != crate::relay::State::Stopped) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                h.kill();
             }
         });
     }

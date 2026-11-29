@@ -119,6 +119,74 @@ pub struct RestreamSettings {
     pub allow_self_signed: bool,
 }
 
+/// Une plateforme du multistream intégré.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Destination {
+    /// "twitch", "kick", "youtube", "facebook" ou "custom".
+    pub platform: String,
+    /// Nom affiché (pour les serveurs personnalisés).
+    pub name: String,
+    pub server: String,
+    pub key: String,
+    pub enabled: bool,
+}
+
+impl Default for Destination {
+    fn default() -> Self {
+        Self { platform: "custom".into(), name: String::new(), server: String::new(), key: String::new(), enabled: true }
+    }
+}
+
+impl Destination {
+    pub fn new(platform: &str) -> Self {
+        let server = match platform {
+            "twitch" => "rtmp://live.twitch.tv/app",
+            "youtube" => "rtmp://a.rtmp.youtube.com/live2",
+            "facebook" => "rtmps://live-api-s.facebook.com:443/rtmp",
+            _ => "",
+        };
+        Self { platform: platform.into(), server: server.into(), ..Default::default() }
+    }
+
+    pub fn label(&self) -> String {
+        match self.platform.as_str() {
+            "twitch" => "Twitch".into(),
+            "kick" => "Kick".into(),
+            "youtube" => "YouTube".into(),
+            "facebook" => "Facebook".into(),
+            _ if !self.name.trim().is_empty() => self.name.trim().into(),
+            _ => "Serveur personnalisé".into(),
+        }
+    }
+
+    /// Adresse complète (serveur + clé). Kick affiche son serveur sans « /app » : on l'ajoute.
+    pub fn url(&self) -> String {
+        let mut server = self.server.trim().trim_end_matches('/').to_string();
+        let path_empty = server.split("://").nth(1).is_some_and(|rest| !rest.contains('/'));
+        if self.platform == "kick" && path_empty {
+            server.push_str("/app");
+        }
+        format!("{server}/{}", self.key.trim())
+    }
+
+    pub fn ready(&self) -> bool {
+        self.enabled && !self.server.trim().is_empty() && !self.key.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiSettings {
+    pub destinations: Vec<Destination>,
+}
+
+impl Default for MultiSettings {
+    fn default() -> Self {
+        Self { destinations: vec![Destination::new("twitch"), Destination::new("kick")] }
+    }
+}
+
 /// Chat : via Restream, Twitch en direct, ou désactivé.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -182,6 +250,8 @@ pub struct Settings {
     pub remote: RemoteSettings,
     pub hotkeys: std::collections::BTreeMap<String, String>,
     pub restream: RestreamSettings,
+    /// Multistream intégré : le live part directement vers plusieurs plateformes.
+    pub multistream: MultiSettings,
     pub chat: ChatSettings,
     /// Mises à jour installées automatiquement (jamais pendant un live).
     pub auto_update: bool,
@@ -277,6 +347,7 @@ impl Default for Settings {
             remote: RemoteSettings::default(),
             hotkeys: Default::default(),
             restream: RestreamSettings::default(),
+            multistream: MultiSettings::default(),
             chat: ChatSettings::default(),
             auto_update: true,
             electron_imported: false,

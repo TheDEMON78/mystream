@@ -115,6 +115,37 @@ fn chat_line(ui: &mut egui::Ui, m: &Message) {
     }
 }
 
+/// D'où viennent titre, catégorie et spectateurs : l'application Restream,
+/// ou les comptes Twitch et Kick du multistream intégré.
+#[derive(Clone)]
+pub enum InfoSource {
+    Restream(crate::model::RestreamSettings),
+    Accounts,
+}
+
+impl InfoSource {
+    fn live_info(&self) -> Vec<(String, PlatformInfo)> {
+        match self {
+            InfoSource::Restream(c) => restream::live_info(c),
+            InfoSource::Accounts => crate::accounts::live_info(),
+        }
+    }
+
+    fn categories(&self, q: &str) -> Result<Vec<String>, String> {
+        match self {
+            InfoSource::Restream(c) => restream::categories(c, q),
+            InfoSource::Accounts => crate::accounts::categories(q),
+        }
+    }
+
+    fn update(&self, title: &str, category: &str) -> Result<(), String> {
+        match self {
+            InfoSource::Restream(c) => restream::update_info(c, title, category).map(|_| ()),
+            InfoSource::Accounts => crate::accounts::update_info(title, category),
+        }
+    }
+}
+
 /// État du dock « Titre et catégorie ».
 #[derive(Default)]
 pub struct LiveDock {
@@ -137,6 +168,18 @@ pub struct Pending {
 }
 
 impl App {
+    pub(super) fn info_source(&self) -> Option<InfoSource> {
+        if self.project.settings.stream.service == "multi" {
+            return Some(InfoSource::Accounts);
+        }
+        self.restream_used().then(|| InfoSource::Restream(self.project.settings.restream.clone()))
+    }
+
+    /// Relais du multistream intégré pendant le live.
+    pub(super) fn relays(&self) -> Option<Arc<crate::relay::Hub>> {
+        self.shared.outputs.lock().get(&crate::engine::key(Kind::Stream)).and_then(|o| o.relays.clone())
+    }
+
     pub(super) fn restream_used(&self) -> bool {
         let s = &self.project.settings;
         !s.restream.url.trim().is_empty() && (s.stream.service == "restream" || s.chat.mode == "restream")
@@ -183,7 +226,7 @@ impl App {
 
     /// Plateformes connectées : nom, spectateurs, couleur (barre « En direct »).
     pub(super) fn live_platforms(&self) -> Vec<(String, Option<u64>, Color32)> {
-        if !self.restream_used() {
+        if self.info_source().is_none() {
             return Vec::new();
         }
         let info = self.live.info.lock();
@@ -276,19 +319,60 @@ impl App {
 
     fn refresh_live(&mut self) {
         self.live.fetched = Some(Instant::now());
-        let (cfg, info) = (self.project.settings.restream.clone(), self.live.info.clone());
-        std::thread::spawn(move || *info.lock() = Some(restream::live_info(&cfg)));
+        let Some(src) = self.info_source() else { return };
+        let info = self.live.info.clone();
+        std::thread::spawn(move || *info.lock() = Some(src.live_info()));
+    }
+
+    /// État de chaque plateforme du multistream (pendant le live).
+    fn relay_status(&mut self, ui: &mut egui::Ui) {
+        let Some(hub) = self.relays() else {
+            if self.project.settings.stream.service == "multi" {
+                let n = self.project.settings.multistream.destinations.iter().filter(|d| d.enabled).count();
+                ui.label(RichText::new(format!("Multistream : {n} plateforme(s) activée(s). Elles démarrent avec le live.")).small().color(theme::MUTED));
+                ui.add_space(4.0);
+            }
+            return;
+        };
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        for (i, st) in hub.statuses().iter().enumerate() {
+            use crate::relay::State;
+            let color = match st.state {
+                State::Live => theme::SUCCESS,
+                State::Connecting | State::Retrying => Color32::from_rgb(0xf0, 0xb4, 0x29),
+                State::GaveUp => theme::DANGER,
+                State::Stopped => theme::MUTED,
+            };
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, color);
+                ui.label(theme::title(&st.label));
+                ui.label(RichText::new(st.text()).small().color(theme::MUTED));
+                if matches!(st.state, State::Retrying | State::GaveUp) && ui.small_button("Réessayer").clicked() {
+                    hub.retry(i);
+                }
+            });
+            if let Some(r) = st.reason.as_ref().filter(|_| st.state != State::Live) {
+                ui.label(RichText::new(r).small().color(theme::DANGER));
+            }
+        }
+        ui.add_space(4.0);
+        theme::line(ui);
+        ui.add_space(4.0);
     }
 
     pub(super) fn live_dock(&mut self, ui: &mut egui::Ui) {
-        let used = self.restream_used();
+        let source = self.info_source();
+        let used = source.is_some();
+        let accounts = matches!(source, Some(InfoSource::Accounts));
         if used && self.live.fetched.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
             self.refresh_live();
         }
         theme::dock(ui, "Titre et catégorie", true, |ui, part| match part {
             Part::Body => {
+                self.relay_status(ui);
                 if !used {
-                    ui.label(RichText::new("Reliez MyStream à votre application Restream (Paramètres > Restream) pour voir et modifier le titre, la catégorie et les spectateurs de vos chaînes.").italics().color(theme::MUTED));
+                    ui.label(RichText::new("Choisissez le multistream intégré (Paramètres > Stream) et connectez vos comptes Twitch et Kick, ou reliez votre application Restream, pour voir et modifier le titre, la catégorie et les spectateurs de vos chaînes.").italics().color(theme::MUTED));
                     return;
                 }
                 let info = self.live.info.lock().clone();
@@ -311,9 +395,12 @@ impl App {
                             }
                             ui.label(RichText::new(&i.category).small().color(theme::MUTED));
                         } else {
-                            ui.label(RichText::new("non connecté dans Restream").small().color(theme::MUTED));
+                            ui.label(RichText::new(if accounts { "compte non connecté (Paramètres > Multistream)" } else { "non connecté dans Restream" }).small().color(theme::MUTED));
                         }
                     });
+                    if let Some(e) = &i.error {
+                        ui.label(RichText::new(e).small().color(theme::DANGER));
+                    }
                 }
                 if !self.live.filled
                     && let Some((_, i)) = info.iter().find(|(_, i)| i.connected)
@@ -331,8 +418,10 @@ impl App {
                 let q = self.live.category.trim().to_string();
                 if r.changed() && q.chars().count() >= 3 && q != self.live.searched {
                     self.live.searched = q.clone();
-                    let (cfg, sug) = (self.project.settings.restream.clone(), self.live.suggestions.clone());
-                    std::thread::spawn(move || *sug.lock() = restream::categories(&cfg, &q).unwrap_or_default());
+                    let sug = self.live.suggestions.clone();
+                    if let Some(src) = source.clone() {
+                        std::thread::spawn(move || *sug.lock() = src.categories(&q).unwrap_or_default());
+                    }
                 }
                 if r.has_focus() || r.lost_focus() {
                     let list = self.live.suggestions.lock().clone();
@@ -348,8 +437,8 @@ impl App {
                     .add(egui::Button::new("Mettre à jour sur toutes les plateformes").fill(theme::ACCENT2).min_size(vec2(ui.available_width(), 28.0)))
                     .clicked()
                 {
-                    let (cfg, title, cat, msg, info) = (
-                        self.project.settings.restream.clone(),
+                    let (src, title, cat, msg, info) = (
+                        source.clone().unwrap_or(InfoSource::Accounts),
                         self.live.title.clone(),
                         self.live.category.clone(),
                         self.live.message.clone(),
@@ -357,11 +446,11 @@ impl App {
                     );
                     *msg.lock() = Some(("Mise à jour…".into(), false));
                     std::thread::spawn(move || {
-                        *msg.lock() = Some(match restream::update_info(&cfg, &title, &cat) {
+                        *msg.lock() = Some(match src.update(&title, &cat) {
                             Ok(_) => ("Titre et catégorie mis à jour.".into(), false),
                             Err(e) => (e, true),
                         });
-                        *info.lock() = Some(restream::live_info(&cfg));
+                        *info.lock() = Some(src.live_info());
                     });
                 }
                 if let Some((m, err)) = self.live.message.lock().clone() {

@@ -8,7 +8,8 @@ use crate::theme;
 use egui::{Color32, RichText, vec2};
 
 /// Plateformes proposées pour le streaming, avec leur serveur RTMP.
-pub const SERVICES: [(&str, &str, &str); 6] = [
+pub const SERVICES: [(&str, &str, &str); 7] = [
+    ("multi", "Multistream intégré (Twitch + Kick en même temps)", ""),
     ("restream", "Restream (votre application)", ""),
     ("twitch", "Twitch", "rtmp://live.twitch.tv/app"),
     ("youtube", "YouTube", "rtmp://a.rtmp.youtube.com/live2"),
@@ -48,6 +49,10 @@ pub struct Wizard {
     service: String,
     key: String,
     restream_url: String,
+    /// Multistream : clé Twitch, serveur et clé Kick.
+    twitch_key: String,
+    kick_server: String,
+    kick_key: String,
     quality: usize,
     mic: String,
     add_screen: bool,
@@ -182,6 +187,9 @@ impl App {
             service: s.stream.service.clone(),
             key: s.stream.key.clone(),
             restream_url: if s.restream.url.is_empty() { "http://localhost:3050".into() } else { s.restream.url.clone() },
+            twitch_key: s.multistream.destinations.iter().find(|d| d.platform == "twitch").map(|d| d.key.clone()).unwrap_or_default(),
+            kick_server: s.multistream.destinations.iter().find(|d| d.platform == "kick").map(|d| d.server.clone()).unwrap_or_default(),
+            kick_key: s.multistream.destinations.iter().find(|d| d.platform == "kick").map(|d| d.key.clone()).unwrap_or_default(),
             quality: if crate::output::encoders().first().is_some_and(|e| e != "libx264") { 0 } else { 2 },
             mic: s.audio.mic_device.clone(),
             add_screen: true,
@@ -221,7 +229,16 @@ impl App {
                             }
                         });
                         ui.end_row();
-                        if w.service == "restream" {
+                        if w.service == "multi" {
+                            ui.label("Clé de stream Twitch");
+                            ui.add(egui::TextEdit::singleline(&mut w.twitch_key).password(true).desired_width(260.0));
+                            ui.end_row();
+                            ui.label("Serveur Kick (Stream URL)");
+                            ui.add(egui::TextEdit::singleline(&mut w.kick_server).hint_text("rtmps://….live-video.net:443").desired_width(260.0));
+                            ui.end_row();
+                            ui.label("Clé de stream Kick");
+                            ui.add(egui::TextEdit::singleline(&mut w.kick_key).password(true).desired_width(260.0));
+                        } else if w.service == "restream" {
                             ui.label("Adresse de Restream");
                             ui.add(egui::TextEdit::singleline(&mut w.restream_url).desired_width(260.0));
                         } else {
@@ -273,7 +290,23 @@ impl App {
         let (_, width, height, fps, rate) = QUALITIES[w.quality];
         if w.stream {
             s.stream.service = w.service.clone();
-            if w.service == "restream" {
+            if w.service == "multi" {
+                let m = &mut s.multistream.destinations;
+                for (platform, server, key) in [("twitch", None, &w.twitch_key), ("kick", Some(&w.kick_server), &w.kick_key)] {
+                    let d = match m.iter_mut().position(|d| d.platform == platform) {
+                        Some(i) => &mut m[i],
+                        None => {
+                            m.push(crate::model::Destination::new(platform));
+                            m.last_mut().unwrap()
+                        }
+                    };
+                    d.key = key.trim().to_string();
+                    if let Some(sv) = server {
+                        d.server = sv.trim().to_string();
+                    }
+                    d.enabled = !d.key.is_empty() || platform == "twitch";
+                }
+            } else if w.service == "restream" {
                 s.restream.url = w.restream_url.trim().to_string();
             } else {
                 s.stream.key = w.key.trim().to_string();

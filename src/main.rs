@@ -14,6 +14,8 @@ mod engine;
 mod model;
 mod obs_import;
 mod output;
+mod relay;
+mod accounts;
 mod overlay;
 mod remote;
 mod restream;

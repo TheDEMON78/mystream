@@ -82,6 +82,7 @@ pub struct App {
     chat: crate::chat::Chat,
     pending: Vec<live::Pending>,
     live: live::LiveDock,
+    acc_form: settings::AccountsForm,
     session: Option<session::Session>,
     recap: Option<session::Summary>,
     history_open: bool,
@@ -146,6 +147,7 @@ impl App {
             chat: Default::default(),
             pending: Vec::new(),
             live: Default::default(),
+            acc_form: Default::default(),
             session: None,
             recap: None,
             history_open: false,
@@ -2051,7 +2053,7 @@ fn version_label() -> String {
 }
 
 /// Ouvre un dossier ou une adresse avec l'application par défaut.
-fn open_path(target: &str) {
+pub(crate) fn open_path(target: &str) {
     let cmd = if cfg!(windows) { "explorer" } else { "xdg-open" };
     let _ = std::process::Command::new(cmd).arg(target).spawn();
 }

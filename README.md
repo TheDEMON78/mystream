@@ -59,6 +59,17 @@ droits administrateur, raccourcis sur le bureau et dans le menu Démarrer), ou
   appliquées au prochain lancement, ou tout de suite en un clic.
 - **Sources cachées arrêtées** : une caméra, une capture ou un média qui n'est
   plus affiché est arrêté après 3 s (la caméra s'éteint), puis relancé.
+- **Multistream intégré** (Restream recodé dans l'application) : le live part
+  en même temps vers Twitch, Kick, YouTube, Facebook ou tout serveur RTMP,
+  encodé une seule fois et recopié sans réencodage. Chaque plateforme a son
+  propre relais : si l'une tombe, les autres continuent, et elle se reconnecte
+  toute seule (3 s, puis attente croissante ; arrêt après 6 échecs, bouton
+  « Réessayer »). Les adresses rtmps:// (Kick) passent par un tunnel TLS
+  intégré. Comptes Twitch et Kick connectés (application développeur,
+  redirection `http://localhost:17563/callback`) : clé Twitch et serveur + clé
+  Kick récupérés à chaque live, titre et catégorie changés sur les deux
+  plateformes d'un coup (catégories communes), spectateurs, chat réglé tout
+  seul. État de chaque plateforme dans le dock « Titre et catégorie ».
 - **Restream** (votre application) : adresse d'envoi automatique et
   vérification du serveur RTMP, dock « Titre et catégorie » (titre, catégorie
   avec recherche, spectateurs par plateforme, mise à jour partout).

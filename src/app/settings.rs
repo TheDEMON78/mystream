@@ -15,6 +15,7 @@ pub enum Tab {
     #[default]
     General,
     Stream,
+    Multistream,
     Restream,
     Chat,
     Video,
@@ -25,7 +26,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 9] = [Tab::General, Tab::Stream, Tab::Restream, Tab::Chat, Tab::Video, Tab::Record, Tab::Audio, Tab::StreamDeck, Tab::Hotkeys];
+    const ALL: [Tab; 10] = [Tab::General, Tab::Stream, Tab::Multistream, Tab::Restream, Tab::Chat, Tab::Video, Tab::Record, Tab::Audio, Tab::StreamDeck, Tab::Hotkeys];
 
     pub fn from_index(n: usize) -> Self {
         Self::ALL[n.min(Self::ALL.len() - 1)]
@@ -35,6 +36,7 @@ impl Tab {
         match self {
             Tab::General => "Général",
             Tab::Stream => "Stream",
+            Tab::Multistream => "Multistream",
             Tab::Restream => "Restream",
             Tab::Chat => "Chat",
             Tab::Video => "Vidéo",
@@ -49,6 +51,7 @@ impl Tab {
         match self {
             Tab::General => "⚙",
             Tab::Stream => "📡",
+            Tab::Multistream => "🔀",
             Tab::Restream => "🔁",
             Tab::Chat => "💬",
             Tab::Video => "🖥",
@@ -56,6 +59,42 @@ impl Tab {
             Tab::Audio => "🎤",
             Tab::StreamDeck => "🎮",
             Tab::Hotkeys => "⌨",
+        }
+    }
+}
+
+const NAMES: [&str; 2] = ["Twitch", "Kick"];
+
+/// Applications Twitch et Kick (Client ID et Secret) et connexion en cours.
+#[derive(Default)]
+pub struct AccountsForm {
+    loaded: bool,
+    ids: [String; 2],
+    secrets: [String; 2],
+    busy: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    result: std::sync::Arc<parking_lot::Mutex<Option<(usize, Result<String, String>)>>>,
+    message: Option<(String, bool)>,
+}
+
+impl AccountsForm {
+    fn load(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        for (i, p) in crate::accounts::PLATFORMS.iter().enumerate() {
+            let a = crate::accounts::account(p);
+            (self.ids[i], self.secrets[i]) = (a.client_id, a.client_secret);
+        }
+    }
+
+    /// Enregistre les applications saisies (bouton OK).
+    pub fn save(&mut self) {
+        if self.loaded && self.busy.is_none() {
+            for (i, p) in crate::accounts::PLATFORMS.iter().enumerate() {
+                crate::accounts::set_app(p, &self.ids[i], &self.secrets[i]);
+            }
+            self.loaded = false; // relu à la prochaine ouverture
         }
     }
 }
@@ -148,6 +187,16 @@ impl App {
                 d.stream = def.stream;
                 (d.stream.server, d.stream.key) = (server, key);
             }
+            Tab::Multistream => {
+                // Les plateformes d'origine, en gardant les adresses et clés déjà saisies.
+                let old = std::mem::take(&mut d.multistream.destinations);
+                d.multistream = def.multistream;
+                for n in d.multistream.destinations.iter_mut() {
+                    if let Some(o) = old.iter().find(|o| o.platform == n.platform) {
+                        (n.server, n.key) = (o.server.clone(), o.key.clone());
+                    }
+                }
+            }
             Tab::Restream => d.restream = def.restream,
             Tab::Chat => d.chat = def.chat,
             Tab::Video => (d.width, d.height, d.fps) = (def.width, def.height, def.fps),
@@ -213,6 +262,7 @@ impl App {
                             match self.settings_tab {
                                 Tab::General => self.tab_general(ui),
                                 Tab::Stream => self.tab_stream(ui),
+                                Tab::Multistream => self.tab_multistream(ui),
                                 Tab::Restream => self.tab_restream(ui),
                                 Tab::Chat => self.tab_chat(ui),
                                 Tab::Video => self.tab_video(ui),
@@ -267,6 +317,7 @@ impl App {
         };
         let hotkeys_changed = self.draft.hotkeys != s.hotkeys;
         let chat_changed = self.draft.chat != s.chat || self.draft.restream != s.restream;
+        self.acc_form.save();
         self.project.settings = self.draft.clone();
         // Volumes et filtres : ceux du mixeur ; micro et son du bureau : ceux de l'onglet Audio.
         let (mic_device, desktop_audio) = (self.draft.audio.mic_device.clone(), self.draft.audio.desktop_audio);
@@ -336,7 +387,7 @@ impl App {
             ui.label("Service");
             super::extras::service_combo(ui, "service", &mut d.stream);
             ui.end_row();
-            if d.stream.service != "restream" {
+            if d.stream.service != "restream" && d.stream.service != "multi" {
                 ui.label("Serveur");
                 ui.add(egui::TextEdit::singleline(&mut d.stream.server).hint_text("rtmp://live.twitch.tv/app").desired_width(300.0));
                 ui.end_row();
@@ -348,6 +399,18 @@ impl App {
         if d.stream.service == "restream" {
             hint(ui, "Le live part vers votre application Restream (onglet Restream), qui le relaie vers Twitch et Kick sans le réencoder.");
         }
+        let mut open_multi = false;
+        if d.stream.service == "multi" {
+            let n = d.multistream.destinations.iter().filter(|x| x.enabled).count();
+            hint(ui, &format!("MyStream encode le live une seule fois et l'envoie lui-même à chaque plateforme, sans réencodage : plus besoin de l'application Restream. {n} plateforme(s) activée(s)."));
+            hint(ui, &format!("Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {:.1} Mb/s en envoi.", (d.stream.video_bitrate + d.stream.audio_bitrate) as f32 * n.max(1) as f32 / 1000.0 * 1.2));
+            open_multi = ui.button("🔀  Choisir les plateformes (onglet Multistream)").clicked();
+        }
+        if open_multi {
+            self.settings_tab = Tab::Multistream;
+            return;
+        }
+        let d = &mut self.draft;
         section(ui, "Qualité");
         grid(ui, "stream-q", |ui| {
             ui.label("Encodeur vidéo");
@@ -373,6 +436,168 @@ impl App {
             ui.end_row();
         });
         hint(ui, "Twitch accepte jusqu'à 6 000 kb/s (8 000 pour les partenaires), Kick jusqu'à 8 000 kb/s.");
+    }
+
+    fn tab_multistream(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if self.draft.stream.service != "multi" {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Le multistream n'est pas le service choisi.").color(theme::DANGER));
+                if ui.button("L'utiliser pour le live").clicked() {
+                    self.draft.stream.service = "multi".into();
+                }
+            });
+        }
+        hint(ui, "MyStream envoie le live directement à plusieurs plateformes en même temps, sans réencodage (comme l'application Restream, mais intégré). Une plateforme qui tombe ne coupe pas les autres et se reconnecte toute seule.");
+        section(ui, "Plateformes");
+        let mut remove = None;
+        let twitch_connected = crate::accounts::account("twitch").connected();
+        let kick_connected = crate::accounts::account("kick").connected();
+        for (i, d) in self.draft.multistream.destinations.iter_mut().enumerate() {
+            egui::Frame::new().fill(theme::BG).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut d.enabled, "");
+                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), egui::Sense::hover());
+                    let c = crate::chat::platform_color(&d.platform);
+                    ui.painter().circle_filled(r.center(), 4.0, Color32::from_rgb(c[0], c[1], c[2]));
+                    if d.platform == "custom" {
+                        ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Nom (ex. Trovo)").desired_width(180.0));
+                    } else {
+                        ui.label(theme::title(d.label()));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::tool(ui, "🗑", "Retirer cette plateforme") {
+                            remove = Some(i);
+                        }
+                    });
+                });
+                ui.add_enabled_ui(d.enabled, |ui| {
+                    grid(ui, &format!("dest{i}"), |ui| {
+                        ui.label("Serveur");
+                        let hint_server = match d.platform.as_str() {
+                            "kick" => "rtmps://….global-contribute.live-video.net:443",
+                            _ => "rtmp://…",
+                        };
+                        ui.add(egui::TextEdit::singleline(&mut d.server).hint_text(hint_server).desired_width(300.0));
+                        ui.end_row();
+                        ui.label("Clé de stream");
+                        let key_hint = match d.platform.as_str() {
+                            "twitch" if twitch_connected => "vide : lue sur votre compte Twitch",
+                            "kick" if kick_connected => "lue sur votre compte Kick à chaque live",
+                            _ => "",
+                        };
+                        ui.add(egui::TextEdit::singleline(&mut d.key).password(true).hint_text(key_hint).desired_width(300.0));
+                        ui.end_row();
+                    });
+                    match d.platform.as_str() {
+                        "twitch" => hint(ui, "Clé : dashboard.twitch.tv > Paramètres > Streaming. Avec votre compte Twitch connecté (plus bas), laissez-la vide : MyStream la récupère tout seul."),
+                        "kick" if kick_connected => hint(ui, "Compte Kick connecté : MyStream récupère le serveur et la clé actuels à chaque live, rien à recopier."),
+                        "kick" => hint(ui, "Serveur et clé : dashboard.kick.com > URL et clé du stream. Kick les change souvent : connectez votre compte Kick (plus bas) pour qu'ils soient récupérés tout seuls, ou recopiez-les avant le live. « /app » est ajouté automatiquement."),
+                        "youtube" => hint(ui, "Clé : YouTube Studio > Passer au direct > Clé de flux."),
+                        _ => {}
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.draft.multistream.destinations.remove(i);
+        }
+        ui.menu_button("➕  Ajouter une plateforme", |ui| {
+            for (p, l) in [("twitch", "Twitch"), ("kick", "Kick"), ("youtube", "YouTube"), ("facebook", "Facebook Live"), ("custom", "Serveur RTMP personnalisé")] {
+                if ui.button(l).clicked() {
+                    self.draft.multistream.destinations.push(crate::model::Destination::new(p));
+                    ui.close();
+                }
+            }
+        });
+
+        section(ui, "Comptes : titre, catégorie et spectateurs");
+        hint(ui, "Facultatif : connectez vos comptes pour changer le titre et la catégorie sur les deux plateformes d'un coup (dock « Titre et catégorie ») et voir vos spectateurs. Le live fonctionne sans.");
+        hint(ui, &format!("Il faut une application développeur gratuite par plateforme. Indiquez-y cette adresse de redirection : {}", crate::accounts::REDIRECT));
+        if ui.button("📋  Copier l'adresse de redirection").clicked() {
+            ui.ctx().copy_text(crate::accounts::REDIRECT.to_string());
+            self.notify("Adresse de redirection copiée.", false);
+        }
+        self.accounts_ui(ui);
+    }
+
+    fn accounts_ui(&mut self, ui: &mut egui::Ui) {
+        let f = &mut self.acc_form;
+        f.load();
+        // Résultat d'une connexion terminée.
+        if let Some((i, r)) = f.result.lock().take() {
+            f.busy = None;
+            match r {
+                Ok(login) => {
+                    let c = &mut self.draft.chat;
+                    let channel = if i == 0 { &mut c.twitch_channel } else { &mut c.kick_channel };
+                    if channel.trim().is_empty() {
+                        *channel = login.clone();
+                    }
+                    if c.mode == "off" {
+                        c.mode = "direct".into();
+                    }
+                    f.message = Some((format!("Compte {} connecté : {login}. Le chat de la chaîne est réglé (validez avec OK).", NAMES[i]), false));
+                    self.live = Default::default();
+                }
+                Err(e) => f.message = Some((e, true)),
+            }
+        }
+        for (i, p) in crate::accounts::PLATFORMS.iter().enumerate() {
+            let acc = crate::accounts::account(p);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::title(NAMES[i]));
+                if acc.connected() {
+                    ui.label(RichText::new(format!("✔ connecté : {}", acc.login)).color(theme::SUCCESS));
+                } else {
+                    ui.label(RichText::new("non connecté").color(theme::MUTED));
+                }
+            });
+            grid(ui, &format!("app-{p}"), |ui| {
+                ui.label("Client ID");
+                ui.add(egui::TextEdit::singleline(&mut f.ids[i]).desired_width(300.0));
+                ui.end_row();
+                ui.label("Client Secret");
+                ui.add(egui::TextEdit::singleline(&mut f.secrets[i]).password(true).desired_width(300.0));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                let busy_here = f.busy.as_ref().is_some_and(|(b, _)| *b == i);
+                if busy_here {
+                    ui.spinner();
+                    ui.label(RichText::new("Validez la connexion dans votre navigateur…").color(theme::MUTED));
+                    if ui.button("Annuler").clicked()
+                        && let Some((_, c)) = &f.busy
+                    {
+                        c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else if acc.connected() {
+                    if ui.button("Déconnecter").clicked() {
+                        crate::accounts::disconnect(p);
+                        self.live = Default::default();
+                    }
+                } else if ui.add_enabled(f.busy.is_none(), egui::Button::new(format!("Connecter mon compte {}", NAMES[i]))).clicked() {
+                    crate::accounts::set_app(p, &f.ids[i], &f.secrets[i]);
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    f.busy = Some((i, cancel.clone()));
+                    f.message = None;
+                    let (result, ctx, p) = (f.result.clone(), ui.ctx().clone(), p.to_string());
+                    std::thread::spawn(move || {
+                        let r = crate::accounts::connect(&p, super::open_path, &cancel);
+                        *result.lock() = Some((i, r));
+                        ctx.request_repaint();
+                    });
+                }
+                if ui.link(if i == 0 { "Créer l'application (dev.twitch.tv)" } else { "Créer l'application (kick.com)" }).clicked() {
+                    super::open_path(if i == 0 { "https://dev.twitch.tv/console/apps" } else { "https://kick.com/settings/developer" });
+                }
+            });
+        }
+        if let Some((m, err)) = &f.message {
+            ui.label(RichText::new(m).size(12.0).color(if *err { theme::DANGER } else { theme::SUCCESS }));
+        }
     }
 
     fn tab_restream(&mut self, ui: &mut egui::Ui) {
