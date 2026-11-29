@@ -16,7 +16,7 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "clipboard", "links", "x11", "wayland"] }
 egui = "0.37.0"
 egui-wgpu = "0.37.0"
 egui_extras = { version = "0.37", features = ["http", "image", "webp", "svg"] }
