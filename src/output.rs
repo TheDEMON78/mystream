@@ -76,6 +76,7 @@ pub fn ffmpeg_path() -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(test)]
 pub fn ffmpeg_command() -> Command {
     command()
 }
@@ -180,7 +181,7 @@ impl Output {
     /// au plus : à appeler hors de l'interface).
     pub fn start(kind: Kind, s: &Settings, width: u32, height: u32, audio: Receiver<Arc<Vec<f32>>>) -> Result<Self> {
         let mut secret = s.stream.key.trim().to_string();
-        let target = if kind == Kind::Stream && s.stream.service == "restream" {
+        let mut target = if kind == Kind::Stream && s.stream.service == "restream" {
             let (url, key) = crate::restream::ingest_url(&s.restream).map_err(|e| anyhow!(e))?;
             crate::restream::check_rtmp(&url).map_err(|e| anyhow!(e))?;
             secret = key;
@@ -188,11 +189,27 @@ impl Output {
         } else {
             None
         };
-        // Multistream intégré : FFmpeg encode une fois et envoie le flux à MyStream, qui le relaie.
+        // Streaming : FFmpeg encode et envoie le flux à MyStream, qui l'envoie lui-même en
+        // RTMP à chaque plateforme (une seule, ou plusieurs en multistream).
         let mut relays = None;
         let mut secrets: Vec<String> = Vec::new();
-        let multi_target = if kind == Kind::Stream && s.stream.service == "multi" {
-            let mut dests = s.multistream.destinations.clone();
+        let multi_target = if kind == Kind::Stream {
+            let multi = s.stream.service == "multi";
+            let mut dests = if multi {
+                s.multistream.destinations.clone()
+            } else if let Some(url) = target.take() {
+                // Restream : adresse d'ingestion complète.
+                let (server, key) = url.rsplit_once('/').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((url.clone(), String::new()));
+                vec![crate::model::Destination { platform: "custom".into(), name: "Restream".into(), server, key, ..Default::default() }]
+            } else {
+                if s.stream.server.trim().is_empty() || s.stream.key.trim().is_empty() {
+                    return Err(anyhow!("Serveur ou clé de stream manquant (Paramètres > Stream)."));
+                }
+                let mut d = crate::model::Destination::new(&s.stream.service);
+                d.server = s.stream.server.trim().to_string();
+                d.key = s.stream.key.trim().to_string();
+                vec![d]
+            };
             for d in dests.iter_mut().filter(|d| d.enabled && d.platform == "twitch" && d.key.trim().is_empty()) {
                 if let Ok(k) = crate::accounts::twitch_stream_key() {
                     d.key = k; // clé lue sur le compte Twitch connecté
@@ -208,6 +225,9 @@ impl Output {
                 }
             }
             let ready: Vec<_> = dests.into_iter().filter(|d| d.ready()).collect();
+            if ready.is_empty() && !multi {
+                return Err(anyhow!("Serveur ou clé de stream manquant (Paramètres > Stream)."));
+            }
             if ready.is_empty() {
                 return Err(anyhow!("Aucune plateforme prête : activez au moins une destination avec son serveur et sa clé (Paramètres > Multistream)."));
             }
@@ -228,7 +248,7 @@ impl Output {
                 let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le multistream")?;
                 let port = listener.local_addr()?.port();
                 hubs.push(crate::relay::Hub::start(listener, g));
-                log::info!("Multistream à {kbps} kb/s vers : {}", names.join(", "));
+                log::info!("Envoi à {kbps} kb/s vers : {}", names.join(", "));
                 targets.push((kbps, format!("tcp://127.0.0.1:{port}")));
             }
             relays = Some(Arc::new(crate::relay::Relays::new(hubs)));

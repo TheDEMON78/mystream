@@ -12,10 +12,8 @@
 use crate::model::Destination;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -96,7 +94,6 @@ struct Cache {
 struct Slot {
     status: Arc<Mutex<DestStatus>>,
     retry: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
 }
 
 /// Répartiteur : reçoit le flux encodé et le recopie vers chaque destination.
@@ -128,8 +125,8 @@ impl Hub {
                 source_kbps: 0.0,
                 resyncs: 0,
             }));
-            let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)) };
-            let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), child: slot.child.clone(), stop: stop.clone(), tls_error: Default::default() };
+            let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)) };
+            let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), stop: stop.clone(), tls_error: Default::default() };
             std::thread::spawn(move || relay.run());
             senders.push((tx, lost));
             slots.push(slot);
@@ -172,11 +169,6 @@ impl Hub {
     /// Arrêt forcé (l'arrêt normal passe par la fin du flux).
     pub fn kill(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        for s in &self.slots {
-            if let Some(c) = s.child.lock().as_mut() {
-                let _ = c.kill();
-            }
-        }
     }
 }
 
@@ -278,6 +270,7 @@ fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>
     Ok(())
 }
 
+#[cfg(test)]
 fn write_tag(w: &mut impl Write, t: &Tag, ts: u32) -> std::io::Result<()> {
     let n = t.data.len() as u32;
     let s = n.to_be_bytes();
@@ -294,7 +287,6 @@ struct Relay {
     lost: Arc<AtomicBool>,
     status: Arc<Mutex<DestStatus>>,
     retry: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
     stop: Arc<AtomicBool>,
     tls_error: Arc<Mutex<Option<String>>>,
 }
@@ -323,14 +315,9 @@ impl Relay {
             }
             first = false;
             let started = Instant::now();
-            let log = Arc::new(Mutex::new(VecDeque::new()));
-            let end = self.session(&log);
+            let end = self.session();
             let was_live = self.status.lock().live_since.take().is_some();
             self.status.lock().kbps = 0.0;
-            if let Some(mut c) = self.child.lock().take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
             let reason = match end {
                 End::Finished => {
                     self.status.lock().state = State::Stopped;
@@ -338,12 +325,11 @@ impl Relay {
                 }
                 End::Failed(r) => r,
             };
-            let lines: Vec<String> = log.lock().iter().cloned().collect();
             let reason = match self.tls_error.lock().take() {
                 Some(e) => format!("Connexion sécurisée (rtmps) refusée : {e}"),
-                None => classify(&lines).map(String::from).unwrap_or(reason),
+                None => reason,
             };
-            log::warn!("Multistream {} : {reason} — {}", self.dest.label(), lines.last().map(String::as_str).unwrap_or(""));
+            log::warn!("Multistream {} : {reason}", self.dest.label());
             if was_live && started.elapsed() > STABLE {
                 failures = 0;
             }
@@ -362,7 +348,7 @@ impl Relay {
                     failures = 0;
                     break;
                 }
-                if until.is_some_and(|t| Instant::now() >= t) {
+                if until.is_some_and(|t| Instant::now() >= t) || self.stop.load(Ordering::Relaxed) {
                     break;
                 }
                 match self.rx.recv_timeout(Duration::from_millis(200)) {
@@ -377,16 +363,22 @@ impl Relay {
         self.status.lock().state = State::Stopped;
     }
 
-    /// Une connexion : lance FFmpeg vers la plateforme et lui passe le flux jusqu'à la fin ou l'erreur.
-    fn session(&self, log: &Arc<Mutex<VecDeque<String>>>) -> End {
-        let mut stdin = match self.spawn(log) {
-            Ok(x) => x,
+    /// Une connexion à la plateforme (envoi RTMP de MyStream), jusqu'à la fin ou l'erreur.
+    fn session(&self) -> End {
+        let url = self.dest.url();
+        let publisher = match crate::rtmp::Publisher::connect(&url, self.tls_error.clone()) {
+            Ok(p) => p,
             Err(e) => return End::Failed(e),
         };
-        let exited = || self.child.lock().as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+        log::info!("Multistream {} : publication acceptée", self.dest.label());
+        {
+            let mut s = self.status.lock();
+            s.state = State::Live;
+            s.reason = None;
+            s.live_since = Some(Instant::now());
+        }
         let mut base: Option<u32> = None;
         let mut need_key = true;
-        let mut checked = Instant::now();
         let mut window = (Instant::now(), 0usize);
         loop {
             let el = window.0.elapsed();
@@ -394,26 +386,19 @@ impl Relay {
                 self.status.lock().kbps = window.1 as f32 * 8.0 / 1000.0 / el.as_secs_f32();
                 window = (Instant::now(), 0);
             }
-            if checked.elapsed() > Duration::from_millis(500) {
-                checked = Instant::now();
-                if exited() {
-                    return End::Failed("La plateforme a coupé la connexion.".into());
-                }
+            if self.stop.load(Ordering::Relaxed) {
+                publisher.finish();
+                return End::Finished;
+            }
+            if publisher.closed() {
+                return End::Failed(publisher.send(0, 0, &[]).err().unwrap_or_else(|| "La plateforme a coupé la connexion.".into()));
             }
             let tag = match self.rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(t) => t,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    // Fin du live : FFmpeg termine proprement la connexion.
-                    drop(stdin);
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < deadline {
-                        if exited() {
-                            return End::Finished;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    return End::Finished; // FFmpeg est arrêté de force par l'appelant
+                    publisher.finish(); // fin du live
+                    return End::Finished;
                 }
             };
             // Comme OBS : une plateforme en retard de plus de 0,7 s (connexion qui ne suit
@@ -431,7 +416,7 @@ impl Relay {
                 }
             }
             if need_key && !tag.key {
-                // Au démarrage on attend la première image clé ; ensuite, seul l'image attend.
+                // Au démarrage on attend la première image clé ; ensuite, seule l'image attend.
                 if base.is_none() || tag.kind == 9 {
                     continue;
                 }
@@ -439,102 +424,27 @@ impl Relay {
                 need_key = false;
                 if base.is_none() {
                     base = Some(tag.ts);
-                    // En-tête FLV, puis métadonnées et configuration des codecs.
+                    // Métadonnées et configuration des codecs avant la première image.
                     let c = self.cache.lock();
                     let init: Vec<Tag> = [&c.meta, &c.video_cfg, &c.audio_cfg].into_iter().flatten().cloned().collect();
                     drop(c);
-                    let mut buf = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
                     for t in &init {
-                        let _ = write_tag(&mut buf, t, 0);
-                    }
-                    if stdin.write_all(&buf).is_err() {
-                        return End::Failed("La plateforme a refusé la connexion.".into());
+                        if let Err(e) = publisher.send(t.kind, 0, &t.data) {
+                            return End::Failed(e);
+                        }
                     }
                 }
             }
             let b = base.unwrap_or(0);
-            if tag.ts < b {
-                continue; // son légèrement antérieur à l'image clé de départ
+            if tag.ts < b || tag.kind == 18 {
+                continue; // son antérieur à l'image clé de départ ; métadonnées déjà envoyées
             }
-            if write_tag(&mut stdin, &tag, tag.ts - b).is_err() {
-                return End::Failed("La plateforme a coupé la connexion.".into());
+            if let Err(e) = publisher.send(tag.kind, tag.ts - b, &tag.data) {
+                return End::Failed(e);
             }
-            window.1 += tag.data.len() + 15;
+            window.1 += tag.data.len() + 12;
         }
     }
-
-    fn spawn(&self, log: &Arc<Mutex<VecDeque<String>>>) -> Result<ChildStdin, String> {
-        let url = self.dest.url();
-        let mut args: Vec<String> = ["-hide_banner", "-v", "info", "-stats_period", "2", "-f", "flv", "-i", "pipe:0", "-c", "copy", "-f", "flv"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let target = if let Some(rest) = url.strip_prefix("rtmps://") {
-            let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let (host, port) = match hostport.rsplit_once(':') {
-                Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse::<u16>().unwrap()),
-                _ => (hostport.to_string(), 443),
-            };
-            let local = tls_bridge(host.clone(), port, self.tls_error.clone()).map_err(|e| format!("Tunnel sécurisé impossible : {e}"))?;
-            let app = path.split('/').next().unwrap_or("");
-            args.extend(["-rtmp_tcurl".to_string(), format!("rtmps://{host}:{port}/{app}")]);
-            format!("rtmp://127.0.0.1:{local}/{path}")
-        } else {
-            url.clone()
-        };
-        args.push(target);
-        let mut child = crate::output::ffmpeg_command()
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("FFmpeg introuvable ({e})"))?;
-        crate::perf::boost_child(&child);
-        let stdin = child.stdin.take().ok_or("FFmpeg sans entrée")?;
-        let err = child.stderr.take().ok_or("FFmpeg sans sortie")?;
-        let (status, log) = (self.status.clone(), log.clone());
-        let secret = Some(self.dest.key.trim().to_string()).filter(|k| k.len() >= 6).unwrap_or_default();
-        std::thread::spawn(move || {
-            let mut r = BufReader::new(err);
-            let mut buf = Vec::new();
-            // FFmpeg sépare ses lignes de progression par \r.
-            while r.read_until(b'\r', &mut buf).map(|n| n > 0).unwrap_or(false) {
-                for line in String::from_utf8_lossy(&buf).split(['\r', '\n']).filter(|l| !l.trim().is_empty()) {
-                    let line = if secret.is_empty() { line.to_string() } else { line.replace(&secret, "***") };
-                    let mut s = status.lock();
-                    if s.state == State::Connecting && line.contains("Stream mapping") {
-                        s.state = State::Live;
-                        s.reason = None;
-                        s.live_since = Some(Instant::now());
-                    }
-                    drop(s);
-                    let mut l = log.lock();
-                    l.push_back(line);
-                    if l.len() > 40 {
-                        l.pop_front();
-                    }
-                }
-                buf.clear();
-            }
-        });
-        log::info!("Multistream {} : relais lancé vers {}", self.dest.label(), url.replace(self.dest.key.trim(), "***"));
-        *self.child.lock() = Some(child); // gardé pour l'arrêt forcé
-        Ok(stdin)
-    }
-}
-
-/// Messages d'erreur FFmpeg reconnus (vérifiés par Restream sur de vrais cas).
-fn classify(lines: &[String]) -> Option<&'static str> {
-    let text = lines.iter().rev().take(30).map(String::as_str).collect::<Vec<_>>().join("\n").to_lowercase();
-    const PATTERNS: [(&[&str], &str); 5] = [
-        (&["failed to resolve hostname", "name or service not known", "nodename nor servname", "no such host"], "Serveur introuvable : vérifiez l'adresse du serveur."),
-        (&["connection refused"], "Connexion refusée par le serveur."),
-        (&["timed out", "network is unreachable"], "Délai de connexion dépassé (problème réseau)."),
-        (&["tunnel sécurisé"], "La connexion sécurisée (rtmps) a échoué."),
-        (&["handshake", "broken pipe", "connection reset", "end of file", "error number -10053", "error number -10054", "i/o error", "input/output error"], "Connexion coupée par le serveur : la clé de stream est probablement invalide."),
-    ];
-    PATTERNS.iter().find(|(keys, _)| keys.iter().any(|k| text.contains(k))).map(|(_, r)| *r)
 }
 
 /* Tunnel TLS ------------------------------------------------------------ */
@@ -589,7 +499,7 @@ fn pump_tls(plain: TcpStream, host: &str, port: u16) -> std::io::Result<()> {
     let _ = plain.set_nodelay(true);
     let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other("adresse introuvable"))?;
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
-    let _ = tcp.set_nodelay(true);
+    crate::rtmp::tune(&tcp);
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(std::io::Error::other)?;
     let mut conn = rustls::ClientConnection::new(tls_config(), name).map_err(std::io::Error::other)?;
     while conn.is_handshaking() {
@@ -674,13 +584,6 @@ fn pump_tls(plain: TcpStream, host: &str, port: u16) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reconnait_les_erreurs() {
-        let l = vec!["[tcp @ 0x1] Failed to resolve hostname foo.invalid: Name or service not known".to_string()];
-        assert_eq!(classify(&l), Some("Serveur introuvable : vérifiez l'adresse du serveur."));
-        assert!(classify(&["Connection refused".to_string()]).unwrap().contains("refusée"));
-        assert!(classify(&["tout va bien".to_string()]).is_none());
-    }
 
     #[test]
     fn balise_flv() {

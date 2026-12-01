@@ -16,6 +16,7 @@ mod obs_import;
 mod output;
 mod perf;
 mod relay;
+mod rtmp;
 mod accounts;
 mod overlay;
 mod remote;
