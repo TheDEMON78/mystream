@@ -205,3 +205,35 @@ pub fn fix_shortcuts() {
 
 #[cfg(not(windows))]
 pub fn fix_shortcuts() {}
+
+/// Version affichée par Windows (Paramètres > Applications) : l'installateur l'inscrit,
+/// mais les mises à jour automatiques ne remplacent que les fichiers. On la remet à jour
+/// au démarrage, ainsi que la date.
+pub fn sync_installed_version() {
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        use std::os::windows::process::CommandExt;
+        let n = build();
+        if n == 0 {
+            return;
+        }
+        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyStreamNatif";
+        let reg = |args: &[&str]| std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output();
+        // Seulement si MyStream a été installé (pas pour une version copiée à la main).
+        let Ok(out) = reg(&["query", KEY, "/v", "DisplayVersion"]) else { return };
+        if !out.status.success() {
+            return;
+        }
+        let version = format!("0.1.{n}");
+        if String::from_utf8_lossy(&out.stdout).contains(&format!(" {version}\r")) || String::from_utf8_lossy(&out.stdout).trim_end().ends_with(&version) {
+            return;
+        }
+        let date = crate::output::local_date(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0));
+        let ymd: String = date.split(' ').next().unwrap_or("").replace('-', "");
+        let _ = reg(&["add", KEY, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", &version, "/f"]);
+        if ymd.len() == 8 {
+            let _ = reg(&["add", KEY, "/v", "InstallDate", "/t", "REG_SZ", "/d", &ymd, "/f"]);
+        }
+        log::info!("Version inscrite dans Windows : {version}");
+    });
+}
