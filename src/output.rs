@@ -37,6 +37,8 @@ pub struct Stats {
     pub bitrate_kbps: f32,
     pub speed: f32,
     pub drops: u64,
+    /// Périodes comblées en répétant l'image précédente.
+    pub filled: u64,
     pub error: Option<String>,
     pub ended: bool,
 }
@@ -47,7 +49,10 @@ pub struct Output {
     pub file: Option<PathBuf>,
     pub started: Instant,
     pub stats: Arc<Mutex<Stats>>,
-    video_tx: Option<Sender<Arc<Vec<u8>>>>,
+    /// Images et leur numéro de période (horloge de MyStream, pas celle de FFmpeg).
+    video_tx: Option<Sender<(u64, Arc<Vec<u8>>)>>,
+    clock: Instant,
+    fps: u32,
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<std::sync::atomic::AtomicBool>,
     /// Multistream intégré : un relais par plateforme.
@@ -151,16 +156,19 @@ pub const PRESETS: [(&str, &str); 6] = [
 fn video_args(enc: &str, kbps: u32, fps: u32, preset: &str) -> Vec<String> {
     let preset = if PRESETS.iter().any(|(p, _)| *p == preset) { preset } else { "veryfast" };
     let rate = format!("{kbps}k");
-    let buf = format!("{}k", kbps * 2);
+    // Tampon (VBV) égal au débit, comme OBS et la recommandation d'Amazon IVS (Kick) :
+    // débit régulier, sans pointes que la connexion ou la plateforme absorberaient mal.
+    let buf = format!("{kbps}k");
     let gop = (fps * 2).to_string();
     let mut a: Vec<&str> = match enc {
-        "h264_nvenc" => vec!["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-bf", "2"],
-        "h264_qsv" => vec!["-c:v", enc, "-preset", "medium"],
-        "h264_amf" => vec!["-c:v", enc, "-usage", "transcoding", "-quality", "quality", "-rc", "cbr"],
+        // Image clé toutes les 2 s exactement (pas d'image clé en plus aux changements de scène).
+        "h264_nvenc" => vec!["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-multipass", "qres", "-bf", "2", "-no-scenecut", "1", "-profile:v", "high"],
+        "h264_qsv" => vec!["-c:v", enc, "-preset", "medium", "-profile:v", "high"],
+        "h264_amf" => vec!["-c:v", enc, "-usage", "transcoding", "-quality", "quality", "-rc", "cbr", "-profile:v", "high"],
         "h264_videotoolbox" => vec!["-c:v", enc, "-realtime", "1"],
         // WebM : VP9 en temps réel (processeur).
         "libvpx-vp9" => vec!["-c:v", enc, "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"],
-        _ => vec!["-c:v", "libx264", "-preset", preset, "-tune", "zerolatency"],
+        _ => vec!["-c:v", "libx264", "-preset", preset, "-tune", "zerolatency", "-profile:v", "high", "-sc_threshold", "0", "-keyint_min", &gop],
     };
     a.extend(["-b:v", &rate, "-maxrate", &rate, "-bufsize", &buf, "-g", &gop]);
     a.into_iter().map(String::from).collect()
@@ -222,21 +230,21 @@ impl Output {
         let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le son")?;
         let port = listener.local_addr()?.port();
 
-        let mut args: Vec<String> = vec!["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"].into_iter().map(String::from).collect();
+        let mut args: Vec<String> = vec!["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1"].into_iter().map(String::from).collect();
         let size = format!("{width}x{height}");
+        // Vidéo : connexion locale à grand tampon (le tuyau standard de Windows ne passe
+        // que 4 Ko à la fois, soit des dizaines de milliers d'allers-retours par seconde en 1080p).
+        let video_listener = TcpListener::bind("127.0.0.1:0").context("port local pour la vidéo")?;
+        let video_url = format!("tcp://127.0.0.1:{}?recv_buffer_size=16777216", video_listener.local_addr()?.port());
         let rate = fps.to_string();
         args.extend(
-            // Images datées à leur arrivée (horloge réelle) : si le PC en saute, la vidéo
-            // reste synchronisée avec le son au lieu de prendre du retard.
-            ["-use_wallclock_as_timestamps", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate, "-i", "pipe:0"]
+            ["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate, "-i", &video_url]
                 .into_iter()
                 .map(String::from),
         );
         let audio_url = format!("tcp://127.0.0.1:{port}");
         args.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url].into_iter().map(String::from));
         args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
-        // Cadence constante en sortie : une image manquante est remplacée par la précédente.
-        args.extend(["-fps_mode", "cfr", "-r", &rate].into_iter().map(String::from));
         let (target, file) = match kind {
             Kind::Stream => {
                 args.extend(video_args(&encoder, s.stream.video_bitrate, fps, &s.stream.preset));
@@ -297,18 +305,51 @@ impl Output {
         }
         args.push(target);
 
-        let mut child = command().args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("FFmpeg introuvable")?;
+        let mut child = command().args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("FFmpeg introuvable")?;
         crate::perf::boost_child(&child);
         let stats = Arc::new(Mutex::new(Stats::default()));
 
-        // Vidéo : tampon de 3 images ; si FFmpeg prend du retard, l'image est comptée perdue.
-        let (video_tx, video_rx) = bounded::<Arc<Vec<u8>>>(3);
-        let mut stdin = child.stdin.take().unwrap();
+        // Vidéo : tampon de 3 images. Chaque image porte son numéro de période, calculé
+        // par MyStream au moment où elle est produite : une période sans image (PC en
+        // retard, FFmpeg occupé) est comblée par l'image précédente. La vidéo garde
+        // ainsi exactement le rythme du temps réel et du son, sans saccade.
+        let clock = Instant::now();
+        let (video_tx, video_rx) = bounded::<(u64, Arc<Vec<u8>>)>(6);
+        let st = stats.clone();
         std::thread::spawn(move || {
-            for frame in video_rx {
+            // FFmpeg se connecte en quelques instants ; s'il s'arrête avant, on abandonne.
+            let _ = video_listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stdin = loop {
+                match video_listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => return,
+                }
+            };
+            let _ = stdin.set_nonblocking(false);
+            let _ = stdin.set_nodelay(true);
+            let _ = socket2::SockRef::from(&stdin).set_send_buffer_size(16 << 20);
+            let mut last: Option<(u64, Arc<Vec<u8>>)> = None;
+            for (tick, frame) in video_rx {
+                if let Some((m, prev)) = &last {
+                    if tick <= *m {
+                        continue;
+                    }
+                    let gap = tick - m - 1;
+                    if gap > 0 {
+                        st.lock().filled += gap;
+                    }
+                    for _ in 0..gap {
+                        if stdin.write_all(prev).is_err() {
+                            return;
+                        }
+                    }
+                }
                 if stdin.write_all(&frame).is_err() {
                     break;
                 }
+                last = Some((tick, frame));
             }
         });
 
@@ -373,12 +414,13 @@ impl Output {
             line = line.replace(k.as_str(), "***");
         }
         log::info!("{} démarré ({encoder}) : {line}", kind.label());
-        Ok(Self { kind, encoder, file, started: Instant::now(), stats, video_tx: Some(video_tx), child, audio_stop, relays })
+        Ok(Self { kind, encoder, file, started: Instant::now(), stats, video_tx: Some(video_tx), clock, fps: fps.max(1), child, audio_stop, relays })
     }
 
     /// Envoie une image NV12 ; renvoie false si FFmpeg est en retard (image perdue).
     pub fn push(&self, frame: Arc<Vec<u8>>) -> bool {
-        self.video_tx.as_ref().map(|tx| tx.try_send(frame).is_ok()).unwrap_or(false)
+        let tick = (self.clock.elapsed().as_secs_f64() * self.fps as f64).round() as u64;
+        self.video_tx.as_ref().map(|tx| tx.try_send((tick, frame)).is_ok()).unwrap_or(false)
     }
 
     pub fn ended(&self) -> bool {

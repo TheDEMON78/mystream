@@ -28,6 +28,8 @@ const STABLE: Duration = Duration::from_secs(30);
 const MAX_FAILURES: u32 = 6;
 /// Environ 5 secondes de flux d'avance par relais avant de le resynchroniser.
 const QUEUE: usize = 1500;
+/// Retard au-delà duquel une plateforme saute des images (comme le seuil d'OBS).
+const LATE: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -75,6 +77,8 @@ struct Tag {
     data: Arc<[u8]>,
     /// Image clé vidéo (point de départ possible d'un relais).
     key: bool,
+    /// Arrivée de l'encodeur : sert à mesurer le retard d'une plateforme.
+    at: Instant,
 }
 
 /// Ce qu'un relais doit recevoir avant les images : métadonnées et configurations des codecs.
@@ -210,7 +214,7 @@ fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>
             *kbps.lock() = window.1 as f32 * 8.0 / 1000.0 / el.as_secs_f32();
             window = (Instant::now(), 0);
         }
-        let tag = Tag { kind, ts, data: data.into(), key };
+        let tag = Tag { kind, ts, data: data.into(), key, at: Instant::now() };
         {
             let mut c = cache.lock();
             if kind == 18 {
@@ -368,19 +372,26 @@ impl Relay {
                     return End::Finished; // FFmpeg est arrêté de force par l'appelant
                 }
             };
-            if self.lost.swap(false, Ordering::Relaxed) {
-                need_key = true; // des balises ont été perdues : on reprend à la prochaine image clé
+            // Comme OBS : une plateforme en retard de plus de 0,7 s (connexion qui ne suit
+            // pas) saute des images jusqu'à la prochaine image clé ; le son continue.
+            let late = tag.kind == 9 && base.is_some() && !need_key && tag.at.elapsed() > LATE;
+            if self.lost.swap(false, Ordering::Relaxed) || late {
+                need_key = true;
                 let n = {
                     let mut s = self.status.lock();
                     s.resyncs += 1;
                     s.resyncs
                 };
-                log::warn!("Multistream {} : envoi trop lent, images perdues (saut n° {n})", self.dest.label());
+                if n <= 3 || n % 20 == 0 {
+                    log::warn!("Multistream {} : envoi trop lent, images sautées (saut n° {n})", self.dest.label());
+                }
             }
-            if need_key {
-                if !tag.key {
+            if need_key && !tag.key {
+                // Au démarrage on attend la première image clé ; ensuite, seul l'image attend.
+                if base.is_none() || tag.kind == 9 {
                     continue;
                 }
+            } else if need_key {
                 need_key = false;
                 if base.is_none() {
                     base = Some(tag.ts);
@@ -629,7 +640,7 @@ mod tests {
 
     #[test]
     fn balise_flv() {
-        let t = Tag { kind: 9, ts: 0x0102_0304, data: Arc::from(vec![0x17u8, 1, 0, 0, 0]), key: true };
+        let t = Tag { kind: 9, ts: 0x0102_0304, data: Arc::from(vec![0x17u8, 1, 0, 0, 0]), key: true, at: Instant::now() };
         let mut v = Vec::new();
         write_tag(&mut v, &t, t.ts).unwrap();
         assert_eq!(&v[..11], &[9, 0, 0, 5, 0x02, 0x03, 0x04, 0x01, 0, 0, 0]);
@@ -866,5 +877,51 @@ mod essai_qualite {
             assert!(max_gap < 0.1);
             assert_eq!(back, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod essai_lent {
+    use super::*;
+
+    /// Connexion limitée à 3 Mb/s pour un flux de 6 Mb/s : la vidéo saute, le son passe en entier.
+    #[test]
+    #[ignore]
+    fn connexion_lente() {
+        let dir = std::env::var("MYSTREAM_TEST_DIR").unwrap();
+        let out = format!("{dir}/lent.flv");
+        let _ = std::fs::remove_file(&out);
+        let mut server = crate::output::ffmpeg_command()
+            .args(["-hide_banner", "-loglevel", "error", "-listen", "1", "-i", "rtmp://127.0.0.1:19392/app/k", "-c", "copy", "-y", &out])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let _proxy = std::process::Command::new("python3").arg(format!("{dir}/throttle.py")).arg("375000").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let d = Destination { platform: "custom".into(), name: "Lent".into(), server: "rtmp://127.0.0.1:19391/app".into(), key: "k".into(), enabled: true };
+        let hub = Hub::start(listener, vec![d]);
+        let mut enc = crate::output::ffmpeg_command()
+            .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
+            .args(["-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "6000k", "-c:a", "aac", "-f", "flv"])
+            .arg(format!("tcp://127.0.0.1:{port}"))
+            .spawn()
+            .unwrap();
+        enc.wait().unwrap();
+        let st = hub.statuses()[0].clone();
+        eprintln!("état : {:?}, {:.0} kb/s envoyés, {} sauts", st.state, st.kbps, st.resyncs);
+        hub.kill();
+        let _ = server.wait();
+        let count = |s: &str| {
+            let o = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", s, "-show_entries", "packet=dts_time", "-of", "csv=p=0", &out]).output().unwrap();
+            let v: Vec<f64> = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
+            v
+        };
+        let (v, a) = (count("v"), count("a"));
+        let gap = a.windows(2).map(|w| w[1] - w[0]).fold(0.0f64, f64::max);
+        eprintln!("reçu : {} images, {} paquets de son (plus grand trou de son {gap:.2} s)", v.len(), a.len());
+        assert!(st.resyncs > 0);
+        assert!(gap < 0.5, "le son doit rester continu");
     }
 }
