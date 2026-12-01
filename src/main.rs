@@ -54,8 +54,27 @@ fn icon() -> egui::IconData {
     egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }
 
+/// Plantage : noté dans le journal (avec l'endroit exact) et, sous Windows, affiché.
+fn panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        log::error!("PLANTAGE (fil « {thread} ») : {info}\n{}", std::backtrace::Backtrace::force_capture());
+        #[cfg(windows)]
+        if thread == "main" {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+            use windows::core::{HSTRING, PCWSTR};
+            let text = HSTRING::from(format!(
+                "MyStream a rencontré une erreur et doit se fermer.\n\n{info}\n\nLe détail est dans le journal (Aide > Ouvrir le dossier des journaux)."
+            ));
+            let title = HSTRING::from("MyStream");
+            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR) };
+        }
+    }));
+}
+
 fn main() -> eframe::Result {
     init_logs();
+    panic_hook();
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()

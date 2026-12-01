@@ -101,6 +101,13 @@ impl App {
         theme::apply(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx); // images des emotes du chat
         let render_state = cc.wgpu_render_state.clone().expect("MyStream nécessite le rendu wgpu");
+        // Une erreur de la carte graphique est notée dans le journal au lieu de fermer MyStream.
+        render_state.device.on_uncaptured_error(std::sync::Arc::new(|e| {
+            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                log::error!("Carte graphique : {e}");
+            }
+        }));
         let project = Project::load();
         let mixer = Mixer::new();
         // Détection des encodeurs (quelques lancements de FFmpeg) en arrière-plan.

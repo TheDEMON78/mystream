@@ -182,7 +182,7 @@ impl App {
 
     pub(super) fn restream_used(&self) -> bool {
         let s = &self.project.settings;
-        !s.restream.url.trim().is_empty() && (s.stream.service == "restream" || s.chat.mode == "restream")
+        !s.restream.url.trim().is_empty() && s.stream.service == "restream"
     }
 
     /// Démarre une sortie dans un fil (la connexion à Restream peut prendre quelques secondes).

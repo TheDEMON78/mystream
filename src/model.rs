@@ -267,6 +267,23 @@ pub struct Settings {
     pub ui: UiSettings,
 }
 
+impl Settings {
+    /// Restream ne sert que s'il est le service choisi : sinon le chat passe en direct.
+    pub fn restream_only_if_chosen(&mut self) {
+        if self.stream.service != "restream" && self.chat.mode == "restream" {
+            self.chat.mode = "direct".into();
+        }
+        // Chat direct : chaînes des comptes connectés si elles ne sont pas indiquées.
+        if self.chat.mode == "direct" {
+            for (p, ch) in [("twitch", &mut self.chat.twitch_channel), ("kick", &mut self.chat.kick_channel)] {
+                if ch.trim().is_empty() {
+                    *ch = crate::accounts::account(p).login;
+                }
+            }
+        }
+    }
+}
+
 /// Disposition des docks : rangée du bas et colonne de droite, comme la version Electron.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -789,6 +806,7 @@ impl Project {
         // L'assistant n'est proposé qu'au tout premier lancement.
         p.settings.ui.wizard_done |= existed;
         p.settings.ui.layout = p.settings.ui.layout.clone().normalized();
+        p.settings.restream_only_if_chosen();
         if p.scenes.is_empty() {
             p = Project { settings: p.settings, ..Project::default() };
         }

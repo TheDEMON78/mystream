@@ -387,6 +387,10 @@ impl Compositor {
 
     /// Envoie la dernière image d'une source à la carte graphique, si elle a changé.
     fn upload(&mut self, id: u64, frame: &Frame) {
+        // Image vide (fenêtre capturée réduite ou en cours de redimensionnement) : rien à envoyer.
+        if frame.width == 0 || frame.height == 0 || frame.data.len() < (frame.width * frame.height * 4) as usize {
+            return;
+        }
         let stale = self.sources.get(&id).map(|s| s.width != frame.width || s.height != frame.height).unwrap_or(true);
         if stale {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {

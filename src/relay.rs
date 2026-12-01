@@ -47,12 +47,15 @@ pub struct DestStatus {
     pub live_since: Option<Instant>,
     pub reconnects: u32,
     pub retry_at: Option<Instant>,
+    /// Reprises sur image clé après des images perdues (envoi trop lent vers la plateforme).
+    pub resyncs: u32,
 }
 
 impl DestStatus {
     pub fn text(&self) -> String {
         match self.state {
             State::Connecting => "Connexion…".into(),
+            State::Live if self.resyncs > 0 => format!("En direct · {:.0} kb/s · {} saut(s) d'images", self.kbps, self.resyncs),
             State::Live => format!("En direct · {:.0} kb/s", self.kbps),
             State::Retrying => {
                 let s = self.retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
@@ -112,6 +115,7 @@ impl Hub {
                 live_since: None,
                 reconnects: 0,
                 retry_at: None,
+                resyncs: 0,
             }));
             let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)) };
             let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), child: slot.child.clone(), stop: stop.clone(), tls_error: Default::default() };
@@ -345,6 +349,12 @@ impl Relay {
             };
             if self.lost.swap(false, Ordering::Relaxed) {
                 need_key = true; // des balises ont été perdues : on reprend à la prochaine image clé
+                let n = {
+                    let mut s = self.status.lock();
+                    s.resyncs += 1;
+                    s.resyncs
+                };
+                log::warn!("Multistream {} : envoi trop lent, images perdues (saut n° {n})", self.dest.label());
             }
             if need_key {
                 if !tag.key {
@@ -529,29 +539,31 @@ fn pump_tls(plain: TcpStream, host: &str, port: u16) -> std::io::Result<()> {
                 Ok(n) => n,
             };
             let mut data = &buf[..n];
-            let mut c = c2.lock();
-            while !data.is_empty() {
-                if c.read_tls(&mut data).is_err() || c.process_new_packets().is_err() {
-                    closed2.store(true, Ordering::Relaxed);
-                    break;
-                }
-                loop {
-                    match c.reader().read(&mut out) {
-                        Ok(0) => break,
-                        Ok(m) => {
-                            if plain_w.write_all(&out[..m]).is_err() {
-                                closed2.store(true, Ordering::Relaxed);
-                                break;
-                            }
+            // Déchiffrement sous verrou, écriture vers FFmpeg après : l'envoi n'attend jamais FFmpeg.
+            let mut plain_out = Vec::new();
+            {
+                let mut c = c2.lock();
+                while !data.is_empty() {
+                    if c.read_tls(&mut data).is_err() || c.process_new_packets().is_err() {
+                        closed2.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    loop {
+                        match c.reader().read(&mut out) {
+                            Ok(0) => break,
+                            Ok(m) => plain_out.extend_from_slice(&out[..m]),
+                            Err(_) => break, // WouldBlock : plus rien à lire pour l'instant
                         }
-                        Err(_) => break, // WouldBlock : plus rien à lire pour l'instant
+                    }
+                }
+                while c.wants_write() {
+                    if c.write_tls(&mut tcp_w).is_err() {
+                        break;
                     }
                 }
             }
-            while c.wants_write() {
-                if c.write_tls(&mut tcp_w).is_err() {
-                    break;
-                }
+            if !plain_out.is_empty() && plain_w.write_all(&plain_out).is_err() {
+                closed2.store(true, Ordering::Relaxed);
             }
             if closed2.load(Ordering::Relaxed) {
                 break;

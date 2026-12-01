@@ -316,7 +316,8 @@ impl App {
             (a.enabled, a.port, &a.password, a.lan) != (b.enabled, b.port, &b.password, b.lan)
         };
         let hotkeys_changed = self.draft.hotkeys != s.hotkeys;
-        let chat_changed = self.draft.chat != s.chat || self.draft.restream != s.restream;
+        self.draft.restream_only_if_chosen();
+        let chat_changed = self.draft.chat != s.chat || self.draft.restream != s.restream || self.draft.stream.service != s.stream.service;
         self.acc_form.save();
         self.project.settings = self.draft.clone();
         // Volumes et filtres : ceux du mixeur ; micro et son du bureau : ceux de l'onglet Audio.
@@ -601,6 +602,21 @@ impl App {
     }
 
     fn tab_restream(&mut self, ui: &mut egui::Ui) {
+        let chosen = self.draft.stream.service == "restream";
+        if !chosen {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("Restream n'est pas le service choisi : ces réglages ne sont pas utilisés.").color(theme::MUTED));
+                if ui.button("Utiliser Restream pour le live").clicked() {
+                    self.draft.stream.service = "restream".into();
+                }
+            });
+        }
+        let chosen = self.draft.stream.service == "restream";
+        ui.add_enabled_ui(chosen, |ui| self.tab_restream_fields(ui));
+    }
+
+    fn tab_restream_fields(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.draft;
         hint(ui, "Votre application Restream (BloopStudio) : MyStream lui envoie le live, lit le chat et gère titre, catégorie et spectateurs.");
         grid(ui, "restream", |ui| {
@@ -638,6 +654,8 @@ impl App {
     }
 
     fn tab_chat(&mut self, ui: &mut egui::Ui) {
+        let restream_chosen = self.draft.stream.service == "restream";
+        self.draft.restream_only_if_chosen();
         let c = &mut self.draft.chat;
         if c.mode == "twitch" {
             c.mode = "direct".into(); // ancien réglage « Twitch en direct »
@@ -651,7 +669,10 @@ impl App {
             };
             egui::ComboBox::from_id_salt("chatmode").width(300.0).selected_text(label(&c.mode)).show_ui(ui, |ui| {
                 for m in ["off", "restream", "direct"] {
-                    ui.selectable_value(&mut c.mode, m.to_string(), label(m));
+                    let allowed = m != "restream" || restream_chosen;
+                    ui.add_enabled_ui(allowed, |ui| {
+                        ui.selectable_value(&mut c.mode, m.to_string(), label(m)).on_disabled_hover_text("Choisissez Restream comme service (Paramètres > Stream) pour l'utiliser.");
+                    });
                 }
             });
             ui.end_row();
