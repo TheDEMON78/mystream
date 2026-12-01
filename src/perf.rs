@@ -16,7 +16,35 @@ pub fn boost_process() {
         if let Err(e) = SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS) {
             log::warn!("Priorité haute refusée : {e}");
         }
-        log::info!("Performance : minuteur 1 ms, pas de bridage en arrière-plan, priorité haute");
+        gpu_priority(me, "MyStream");
+        log::info!("Performance : minuteur 1 ms, pas de bridage en arrière-plan, priorité supérieure à la normale");
+    }
+}
+
+/// Priorité de MyStream (Paramètres > Général) : supérieure à la normale, ou haute.
+pub fn set_priority(_high: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
+        let class = if _high { HIGH_PRIORITY_CLASS } else { ABOVE_NORMAL_PRIORITY_CLASS };
+        match SetPriorityClass(GetCurrentProcess(), class) {
+            Ok(()) => log::info!("Priorité de MyStream : {}", if _high { "haute" } else { "supérieure à la normale" }),
+            Err(e) => log::warn!("Priorité refusée : {e}"),
+        }
+    }
+}
+
+/// Priorité sur la carte graphique (comme OBS lancé en administrateur) : quand un jeu
+/// sature la carte, la composition et l'encodage du live passent quand même à temps.
+/// Windows ne l'accorde qu'aux programmes lancés en administrateur.
+#[cfg(windows)]
+unsafe fn gpu_priority(process: windows::Win32::Foundation::HANDLE, name: &str) {
+    use windows::Wdk::Graphics::Direct3D::{D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMTSetProcessSchedulingPriorityClass};
+    let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(process, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH) };
+    if status.is_ok() {
+        log::info!("{name} : priorité haute sur la carte graphique");
+    } else {
+        log::info!("{name} : priorité sur la carte graphique non accordée (lancez MyStream en administrateur pour l'obtenir)");
     }
 }
 
@@ -50,7 +78,9 @@ pub fn boost_child(_child: &std::process::Child) {
     #[cfg(windows)]
     unsafe {
         use std::os::windows::io::AsRawHandle;
-        no_throttling(windows::Win32::Foundation::HANDLE(_child.as_raw_handle()));
+        let h = windows::Win32::Foundation::HANDLE(_child.as_raw_handle());
+        no_throttling(h);
+        gpu_priority(h, "FFmpeg");
     }
 }
 

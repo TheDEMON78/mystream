@@ -178,6 +178,7 @@ impl App {
                 d.minimize_to_tray = def.minimize_to_tray;
                 d.auto_hide_preview = def.auto_hide_preview;
                 d.light_preview = def.light_preview;
+                d.high_priority = def.high_priority;
             }
             Tab::Audio => {
                 d.audio.mic_device = def.audio.mic_device;
@@ -320,6 +321,9 @@ impl App {
         self.draft.restream_only_if_chosen();
         let chat_changed = self.draft.chat != s.chat || self.draft.restream != s.restream || self.draft.stream.service != s.stream.service;
         self.acc_form.save();
+        if self.draft.high_priority != self.project.settings.high_priority {
+            crate::perf::set_priority(self.draft.high_priority);
+        }
         self.project.settings = self.draft.clone();
         // Volumes et filtres : ceux du mixeur ; micro et son du bureau : ceux de l'onglet Audio.
         let (mic_device, desktop_audio) = (self.draft.audio.mic_device.clone(), self.draft.audio.desktop_audio);
@@ -356,6 +360,8 @@ impl App {
         section(ui, "Live");
         ui.checkbox(&mut self.draft.confirm_stop_stream, "Demander confirmation avant d'arrêter le streaming");
         ui.checkbox(&mut self.draft.auto_hide_preview, "Pendant un live, mettre l'aperçu en pause quand MyStream n'est pas au premier plan (allège la carte graphique en jeu)");
+        ui.checkbox(&mut self.draft.high_priority, "Priorité haute pour MyStream (sinon « supérieure à la normale », comme OBS) : si le live saccade en jeu");
+        hint(ui, "Pour la priorité sur la carte graphique (image du live fluide même quand le jeu sature la carte), lancez MyStream en administrateur, comme OBS.");
         ui.checkbox(&mut self.draft.light_preview, "Pendant un live, aperçu à 30 images par seconde (moins de processeur ; le live garde sa cadence)");
         ui.checkbox(&mut self.draft.minimize_to_tray, "Réduire dans la zone de notification (près de l'horloge)");
         section(ui, "Mises à jour");
