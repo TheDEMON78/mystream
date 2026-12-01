@@ -13,7 +13,7 @@ use crate::model::Destination;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -26,8 +26,25 @@ const STABLE: Duration = Duration::from_secs(30);
 const MAX_FAILURES: u32 = 6;
 /// Environ 5 secondes de flux d'avance par relais avant de le resynchroniser.
 const QUEUE: usize = 1500;
-/// Retard au-delà duquel une plateforme saute des images (comme le seuil d'OBS).
+/// Retards au-delà desquels une plateforme saute des images (seuils d'OBS) : images B, puis jusqu'à l'image clé.
 const LATE: Duration = Duration::from_millis(700);
+const LATE_KEY: Duration = Duration::from_millis(900);
+
+/// Mesures d'une connexion, notées dans le journal toutes les 10 s.
+struct Diag {
+    since: Instant,
+    bytes: usize,
+    blocked: Duration,
+    max_lag: Duration,
+    dropped: u32,
+    resyncs: u32,
+}
+
+impl Diag {
+    fn new() -> Self {
+        Self { since: Instant::now(), bytes: 0, blocked: Duration::ZERO, max_lag: Duration::ZERO, dropped: 0, resyncs: 0 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -59,7 +76,7 @@ impl DestStatus {
             State::Connecting => "Connexion…".into(),
             State::Live => {
                 let sent = if self.source_kbps > 0.0 { format!("{:.0} / {:.0} kb/s envoyés", self.kbps, self.source_kbps) } else { format!("{:.0} kb/s envoyés", self.kbps) };
-                if self.resyncs > 0 { format!("En direct · {sent} · {} saut(s) d'images", self.resyncs) } else { format!("En direct · {sent}") }
+                if self.resyncs > 0 { format!("En direct · {sent} · {} image(s) sautée(s)", self.resyncs) } else { format!("En direct · {sent}") }
             }
             State::Retrying => {
                 let s = self.retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
@@ -81,6 +98,33 @@ struct Tag {
     key: bool,
     /// Arrivée de l'encodeur : sert à mesurer le retard d'une plateforme.
     at: Instant,
+    /// Image dont aucune autre ne dépend (image B) : la première à sauter en cas de bouchon.
+    disposable: bool,
+}
+
+/// Image H.264 (balise FLV) dont aucune autre image ne dépend : toutes ses tranches ont nal_ref_idc = 0.
+fn disposable(data: &[u8]) -> bool {
+    if data.len() < 5 || data[0] & 0x0f != 7 || data[1] != 1 {
+        return false;
+    }
+    let mut p = &data[5..];
+    let mut slices = 0;
+    while p.len() > 4 {
+        let n = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
+        if n == 0 || n > p.len() - 4 {
+            return false;
+        }
+        let h = p[4];
+        let typ = h & 0x1f;
+        if typ == 1 || typ == 5 {
+            if (h >> 5) & 3 != 0 {
+                return false;
+            }
+            slices += 1;
+        }
+        p = &p[4 + n..];
+    }
+    slices > 0
 }
 
 /// Ce qu'un relais doit recevoir avant les images : métadonnées et configurations des codecs.
@@ -106,7 +150,7 @@ pub struct Hub {
 
 impl Hub {
     /// `listener` : port local sur lequel FFmpeg (l'encodeur) envoie son flux FLV.
-    pub fn start(listener: TcpListener, dests: Vec<Destination>) -> Self {
+    pub fn start(listener: TcpListener, dests: Vec<Destination>, kbps: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let cache = Arc::new(Mutex::new(Cache::default()));
         let mut slots = Vec::new();
@@ -126,7 +170,7 @@ impl Hub {
                 resyncs: 0,
             }));
             let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)) };
-            let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), stop: stop.clone(), tls_error: Default::default() };
+            let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), stop: stop.clone(), tls_error: Default::default(), kbps };
             std::thread::spawn(move || relay.run());
             senders.push((tx, lost));
             slots.push(slot);
@@ -250,7 +294,8 @@ fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>
             *kbps.lock() = window.1 as f32 * 8.0 / 1000.0 / el.as_secs_f32();
             window = (Instant::now(), 0);
         }
-        let tag = Tag { kind, ts, data: data.into(), key, at: Instant::now() };
+        let disp = kind == 9 && !key && disposable(&data);
+        let tag = Tag { kind, ts, data: data.into(), key, at: Instant::now(), disposable: disp };
         {
             let mut c = cache.lock();
             if kind == 18 {
@@ -289,6 +334,8 @@ struct Relay {
     retry: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     tls_error: Arc<Mutex<Option<String>>>,
+    /// Débit à envoyer (kb/s), pour dimensionner le tampon d'envoi.
+    kbps: u32,
 }
 
 enum End {
@@ -366,7 +413,7 @@ impl Relay {
     /// Une connexion à la plateforme (envoi RTMP de MyStream), jusqu'à la fin ou l'erreur.
     fn session(&self) -> End {
         let url = self.dest.url();
-        let publisher = match crate::rtmp::Publisher::connect(&url, self.tls_error.clone()) {
+        let publisher = match crate::rtmp::Publisher::connect(&url, self.tls_error.clone(), self.kbps) {
             Ok(p) => p,
             Err(e) => return End::Failed(e),
         };
@@ -380,6 +427,7 @@ impl Relay {
         let mut base: Option<u32> = None;
         let mut need_key = true;
         let mut window = (Instant::now(), 0usize);
+        let mut diag = Diag::new();
         loop {
             let el = window.0.elapsed();
             if el >= Duration::from_secs(2) {
@@ -401,19 +449,27 @@ impl Relay {
                     return End::Finished;
                 }
             };
-            // Comme OBS : une plateforme en retard de plus de 0,7 s (connexion qui ne suit
-            // pas) saute des images jusqu'à la prochaine image clé ; le son continue.
-            let late = tag.kind == 9 && base.is_some() && !need_key && tag.at.elapsed() > LATE;
+            // Comme OBS : au-delà de 0,7 s de retard, les images B (dont aucune autre ne
+            // dépend) sautent ; au-delà de 0,9 s, on saute jusqu'à la prochaine image clé.
+            // Le son n'est jamais sauté.
+            let lag = tag.at.elapsed();
+            if tag.kind == 9 && base.is_some() && !need_key && lag > LATE && tag.disposable {
+                self.status.lock().resyncs += 1;
+                diag.dropped += 1;
+                continue;
+            }
+            let late = tag.kind == 9 && base.is_some() && !need_key && lag > LATE_KEY;
             if self.lost.swap(false, Ordering::Relaxed) || late {
                 need_key = true;
-                let n = {
-                    let mut s = self.status.lock();
-                    s.resyncs += 1;
-                    s.resyncs
-                };
+                diag.resyncs += 1;
+                let n = diag.resyncs;
                 if n <= 3 || n % 20 == 0 {
-                    log::warn!("Multistream {} : envoi trop lent, images sautées (saut n° {n})", self.dest.label());
+                    log::warn!("Multistream {} : retard de {} ms, images sautées jusqu'à la prochaine image clé (n° {n})", self.dest.label(), lag.as_millis());
                 }
+            }
+            if need_key && tag.kind == 9 && !tag.key && base.is_some() {
+                self.status.lock().resyncs += 1;
+                diag.dropped += 1;
             }
             if need_key && !tag.key {
                 // Au démarrage on attend la première image clé ; ensuite, seule l'image attend.
@@ -439,10 +495,30 @@ impl Relay {
             if tag.ts < b || tag.kind == 18 {
                 continue; // son antérieur à l'image clé de départ ; métadonnées déjà envoyées
             }
+            let t0 = Instant::now();
             if let Err(e) = publisher.send(tag.kind, tag.ts - b, &tag.data) {
                 return End::Failed(e);
             }
+            diag.blocked += t0.elapsed();
+            diag.max_lag = diag.max_lag.max(lag);
+            diag.bytes += tag.data.len();
             window.1 += tag.data.len() + 12;
+            // Diagnostic toutes les 10 s : où part le temps (envoi bloqué = réseau ou plateforme).
+            if diag.since.elapsed() >= Duration::from_secs(10) {
+                let el = diag.since.elapsed().as_secs_f32();
+                log::info!(
+                    "Multistream {} : {:.0} kb/s envoyés, envoi bloqué {:.0} % du temps, retard max {} ms, file {} balises, {} images sautées, {} reprises sur image clé, tampon d'envoi {} Ko",
+                    self.dest.label(),
+                    diag.bytes as f32 * 8.0 / 1000.0 / el,
+                    diag.blocked.as_secs_f32() / el * 100.0,
+                    diag.max_lag.as_millis(),
+                    self.rx.len(),
+                    diag.dropped,
+                    diag.resyncs,
+                    publisher.send_buffer() / 1024
+                );
+                diag = Diag::new();
+            }
         }
     }
 }
@@ -473,7 +549,7 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 /// Ouvre un port local : la première connexion reçue est chiffrée vers `host:port`.
-pub fn tls_bridge(host: String, port: u16, error: Arc<Mutex<Option<String>>>) -> std::io::Result<u16> {
+pub fn tls_bridge(host: String, port: u16, error: Arc<Mutex<Option<String>>>, kbps: u32) -> std::io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let local = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -486,7 +562,7 @@ pub fn tls_bridge(host: String, port: u16, error: Arc<Mutex<Option<String>>>) ->
                 Err(_) => return,
             }
         };
-        if let Err(e) = pump_tls(plain, &host, port) {
+        if let Err(e) = pump_tls(plain, &host, port, kbps) {
             log::info!("Tunnel TLS vers {host}:{port} fermé ({e})");
             *error.lock() = Some(e.to_string());
         }
@@ -494,12 +570,13 @@ pub fn tls_bridge(host: String, port: u16, error: Arc<Mutex<Option<String>>>) ->
     Ok(local)
 }
 
-fn pump_tls(plain: TcpStream, host: &str, port: u16) -> std::io::Result<()> {
+fn pump_tls(plain: TcpStream, host: &str, port: u16, kbps: u32) -> std::io::Result<()> {
     plain.set_nonblocking(false)?;
     let _ = plain.set_nodelay(true);
-    let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other("adresse introuvable"))?;
+    let addr = crate::rtmp::resolve(host, port).ok_or_else(|| std::io::Error::other("adresse introuvable"))?;
+    log::info!("Tunnel TLS : connexion à {host} ({addr})");
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
-    crate::rtmp::tune(&tcp);
+    crate::rtmp::tune(&tcp, kbps);
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(std::io::Error::other)?;
     let mut conn = rustls::ClientConnection::new(tls_config(), name).map_err(std::io::Error::other)?;
     while conn.is_handshaking() {
@@ -587,7 +664,7 @@ mod tests {
 
     #[test]
     fn balise_flv() {
-        let t = Tag { kind: 9, ts: 0x0102_0304, data: Arc::from(vec![0x17u8, 1, 0, 0, 0]), key: true, at: Instant::now() };
+        let t = Tag { kind: 9, ts: 0x0102_0304, data: Arc::from(vec![0x17u8, 1, 0, 0, 0]), key: true, at: Instant::now(), disposable: false };
         let mut v = Vec::new();
         write_tag(&mut v, &t, t.ts).unwrap();
         assert_eq!(&v[..11], &[9, 0, 0, 5, 0x02, 0x03, 0x04, 0x01, 0, 0, 0]);
@@ -623,7 +700,7 @@ mod essai {
         std::thread::sleep(Duration::from_millis(800));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hub = Hub::start(listener, dests);
+        let hub = Hub::start(listener, dests, 6000);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
             .args(["-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-c:a", "aac", "-flvflags", "no_duration_filesize", "-f", "flv"])
@@ -667,7 +744,7 @@ mod essai_tls {
     #[ignore]
     fn tunnel_tls() {
         use std::io::{Read, Write};
-        let port = super::tls_bridge("example.com".into(), 443, Default::default()).unwrap();
+        let port = super::tls_bridge("example.com".into(), 443, Default::default(), 6000).unwrap();
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n").unwrap();
         let mut out = String::new();
@@ -699,7 +776,7 @@ mod essai_rtmps {
         let port = listener.local_addr().unwrap().port();
         let d = Destination { platform: "kick".into(), name: String::new(), server: "rtmps://localhost:19443".into(), key: "secret".into(), enabled: true, video_bitrate: 0 };
         assert_eq!(d.url(), "rtmps://localhost:19443/app/secret");
-        let hub = Hub::start(listener, vec![d]);
+        let hub = Hub::start(listener, vec![d], 6000);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
             .args(["-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-c:a", "aac", "-f", "flv"])
@@ -743,7 +820,7 @@ mod essai_reconnexion {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19361/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
-        let hub = Hub::start(listener, vec![d]);
+        let hub = Hub::start(listener, vec![d], 6000);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
             .args(["-t", "16", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-c:a", "aac", "-f", "flv"])
@@ -795,7 +872,7 @@ mod essai_qualite {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19371/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
-        let hub = Hub::start(listener, vec![d]);
+        let hub = Hub::start(listener, vec![d], 6000);
         // Même flux envoyé au relais et gardé en fichier pour comparer.
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
@@ -848,7 +925,7 @@ mod essai_lent {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let d = Destination { platform: "custom".into(), name: "Lent".into(), server: "rtmp://127.0.0.1:19391/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
-        let hub = Hub::start(listener, vec![d]);
+        let hub = Hub::start(listener, vec![d], 6000);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
             .args(["-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "6000k", "-c:a", "aac", "-f", "flv"])

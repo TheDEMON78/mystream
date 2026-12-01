@@ -312,6 +312,8 @@ pub fn parse(url: &str) -> Result<Target, String> {
 
 pub struct Publisher {
     w: Arc<Mutex<TcpStream>>,
+    kbps: u32,
+    adjusted: Mutex<Instant>,
     sid: u32,
     closed: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
@@ -329,16 +331,17 @@ fn io_error(e: &std::io::Error, host: &str) -> String {
 
 impl Publisher {
     /// Se connecte et commence la publication. `tls_error` reçoit l'erreur du tunnel rtmps.
-    pub fn connect(url: &str, tls_error: Arc<Mutex<Option<String>>>) -> Result<Self, String> {
+    pub fn connect(url: &str, tls_error: Arc<Mutex<Option<String>>>, kbps: u32) -> Result<Self, String> {
         let t = parse(url)?;
         let addr = if t.tls {
-            let port = crate::relay::tls_bridge(t.host.clone(), t.port, tls_error).map_err(|e| format!("Tunnel sécurisé impossible : {e}"))?;
+            let port = crate::relay::tls_bridge(t.host.clone(), t.port, tls_error, kbps).map_err(|e| format!("Tunnel sécurisé impossible : {e}"))?;
             std::net::SocketAddr::from(([127, 0, 0, 1], port))
         } else {
-            (t.host.as_str(), t.port).to_socket_addrs().map_err(|_| format!("Serveur introuvable : {} (vérifiez l'adresse).", t.host))?.next().ok_or("Adresse introuvable")?
+            resolve(&t.host, t.port).ok_or_else(|| format!("Serveur introuvable : {} (vérifiez l'adresse).", t.host))?
         };
         let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| io_error(&e, &t.host))?;
-        tune(&sock);
+        log::info!("RTMP : connexion à {} ({addr}{})", t.host, if t.tls { ", via le tunnel sécurisé" } else { "" });
+        tune(&sock, kbps);
         sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
         sock.set_write_timeout(Some(Duration::from_secs(30))).ok();
         let mut w = sock.try_clone().map_err(|e| e.to_string())?;
@@ -493,7 +496,7 @@ impl Publisher {
                 }
             }
         });
-        Ok(Self { w, sid, closed, error })
+        Ok(Self { w, kbps, adjusted: Mutex::new(Instant::now()), sid, closed, error })
     }
 
     /// Envoie une balise FLV (8 son, 9 image, 18 métadonnées) comme message RTMP.
@@ -513,10 +516,23 @@ impl Publisher {
                 chunks(&mut o, CS_STREAM, ts, 18, self.sid, &p);
             }
         }
-        self.w.lock().write_all(&o).map_err(|e| {
+        let mut w = self.w.lock();
+        {
+            let mut last = self.adjusted.lock();
+            if last.elapsed() >= Duration::from_secs(1) {
+                *last = Instant::now();
+                adjust(&w, self.kbps);
+            }
+        }
+        w.write_all(&o).map_err(|e| {
             self.closed.store(true, Ordering::Relaxed);
             io_error(&e, "")
         })
+    }
+
+    /// Tampon d'envoi actuel (octets), pour le journal.
+    pub fn send_buffer(&self) -> usize {
+        socket2::SockRef::from(&*self.w.lock()).send_buffer_size().unwrap_or(0)
     }
 
     pub fn closed(&self) -> bool {
@@ -534,10 +550,45 @@ impl Publisher {
     }
 }
 
-/// Envoi immédiat et grand tampon : le débit tient même avec un serveur lointain.
-pub fn tune(sock: &TcpStream) {
+/// Adresse du serveur, IPv4 en priorité (comme OBS) : la route IPv6 de certains
+/// fournisseurs vers les serveurs d'ingestion est bien plus lente.
+pub fn resolve(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    let all: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
+    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
+}
+
+/// Envoi immédiat (pas d'attente de Nagle) et tampon d'envoi adapté.
+pub fn tune(sock: &TcpStream, kbps: u32) {
     let _ = sock.set_nodelay(true);
-    let _ = socket2::SockRef::from(sock).set_send_buffer_size(512 << 10);
+    adjust(sock, kbps);
+}
+
+/// Tampon d'envoi comme OBS : environ une seconde de flux (débit × 128 octets, au moins
+/// 128 Ko) et, sous Windows, au moins la taille idéale que Windows calcule pour cette
+/// connexion (« ideal send backlog »), réévaluée en cours de live.
+pub fn adjust(sock: &TcpStream, kbps: u32) {
+    let r = socket2::SockRef::from(sock);
+    #[allow(unused_mut)]
+    let mut want = (kbps as usize * 128).max(128 << 10);
+    #[cfg(windows)]
+    if let Some(isb) = ideal_send_backlog(sock) {
+        want = want.max(isb);
+    }
+    if r.send_buffer_size().map(|c| c < want).unwrap_or(true) {
+        let _ = r.set_send_buffer_size(want);
+    }
+}
+
+#[cfg(windows)]
+fn ideal_send_backlog(sock: &TcpStream) -> Option<usize> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{SOCKET, WSAIoctl};
+    const SIO_IDEAL_SEND_BACKLOG_QUERY: u32 = 0x4004_747B;
+    let (mut isb, mut ret) = (0u32, 0u32);
+    let r = unsafe {
+        WSAIoctl(SOCKET(sock.as_raw_socket() as usize), SIO_IDEAL_SEND_BACKLOG_QUERY, None, 0, Some(&mut isb as *mut u32 as *mut core::ffi::c_void), 4, &mut ret, None, None)
+    };
+    (r == 0 && isb > 0).then_some(isb as usize)
 }
 
 #[cfg(test)]

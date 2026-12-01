@@ -247,7 +247,7 @@ impl Output {
                 let names: Vec<String> = g.iter().map(|d| d.label()).collect();
                 let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le multistream")?;
                 let port = listener.local_addr()?.port();
-                hubs.push(crate::relay::Hub::start(listener, g));
+                hubs.push(crate::relay::Hub::start(listener, g, kbps + s.stream.audio_bitrate));
                 log::info!("Envoi à {kbps} kb/s vers : {}", names.join(", "));
                 targets.push((kbps, format!("tcp://127.0.0.1:{port}")));
             }
