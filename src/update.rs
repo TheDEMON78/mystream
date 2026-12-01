@@ -5,7 +5,7 @@
 
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,7 +32,8 @@ pub enum State {
     /// Aucune version plus récente.
     UpToDate,
     Available(Available),
-    Downloading,
+    /// Téléchargement : octets reçus et taille totale (si le serveur l'indique).
+    Downloading(u64, Option<u64>),
     /// Installée : utilisée au prochain lancement.
     Ready(u64),
     Failed(String),
@@ -56,7 +57,7 @@ pub fn check(state: Shared) {
     }
     {
         let mut st = state.lock();
-        if matches!(*st, State::Downloading | State::Ready(_) | State::Checking) {
+        if matches!(*st, State::Downloading(..) | State::Ready(_) | State::Checking) {
             return;
         }
         *st = State::Checking;
@@ -102,7 +103,7 @@ pub fn check(state: Shared) {
 /// Télécharge et installe la mise à jour ; l'état passe à Ready quand il ne reste qu'à redémarrer.
 pub fn install(state: Shared, a: Available) {
     let number = a.number;
-    *state.lock() = State::Downloading;
+    *state.lock() = State::Downloading(0, None);
     std::thread::spawn(move || {
         let result = (|| -> Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -110,9 +111,21 @@ pub fn install(state: Shared, a: Available) {
             let zip_path = std::env::temp_dir().join("MyStream-mise-a-jour.zip");
             {
                 let resp = agent().get(&a.url).header("User-Agent", "MyStream").call().map_err(|e| e.to_string())?;
+                let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
                 let mut reader = resp.into_body().into_reader();
                 let mut file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-                std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+                // Copie par morceaux, avec la progression pour l'interface.
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut done = 0u64;
+                loop {
+                    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    done += n as u64;
+                    *state.lock() = State::Downloading(done, total);
+                }
             }
             let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let mut extract = |name: &str| -> Result<Option<PathBuf>, String> {

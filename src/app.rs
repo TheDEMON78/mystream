@@ -1854,7 +1854,7 @@ impl App {
             State::Checking => "Recherche en cours…".into(),
             State::UpToDate => "Vous avez la dernière version.".into(),
             State::Available(a) => format!("Nouvelle version disponible : natif 0.1.{}.", a.number),
-            State::Downloading => "Téléchargement de la mise à jour…".into(),
+            State::Downloading(done, total) => format!("Téléchargement de la mise à jour : {}", progress_text(done, total)),
             State::Ready(n) => format!("Version natif 0.1.{n} installée : elle sera utilisée au prochain lancement."),
             State::Failed(e) => format!("Mise à jour : {e}."),
         })
@@ -1882,8 +1882,15 @@ impl App {
                     }
                 });
             }
-            State::Downloading => {
-                ui.label(RichText::new("Téléchargement de la mise à jour…").color(WARN));
+            State::Downloading(done, total) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Téléchargement de la mise à jour").color(WARN));
+                    if let Some(t) = total.filter(|t| *t > 0) {
+                        ui.add(egui::ProgressBar::new(done as f32 / t as f32).desired_width(220.0).show_percentage());
+                    }
+                    ui.label(RichText::new(progress_text(done, total)).color(theme::MUTED));
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
             State::Ready(n) => {
                 ui.horizontal(|ui| {
@@ -2061,6 +2068,15 @@ fn version_label() -> String {
 }
 
 /// Ouvre un dossier ou une adresse avec l'application par défaut.
+/// « 42 % (12,3 / 29,1 Mo) », ou les mégaoctets reçus si la taille est inconnue.
+fn progress_text(done: u64, total: Option<u64>) -> String {
+    let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0).replace('.', ",");
+    match total.filter(|t| *t > 0) {
+        Some(t) => format!("{} % ({} / {} Mo)", done * 100 / t, mb(done), mb(t)),
+        None => format!("{} Mo reçus", mb(done)),
+    }
+}
+
 pub(crate) fn open_path(target: &str) {
     // Windows : ShellExecute ouvre le navigateur par défaut pour une adresse web
     // (explorer.exe comprend mal les adresses longues avec « ? » et « & »).
