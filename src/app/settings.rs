@@ -177,6 +177,7 @@ impl App {
                 d.confirm_stop_stream = def.confirm_stop_stream;
                 d.minimize_to_tray = def.minimize_to_tray;
                 d.auto_hide_preview = def.auto_hide_preview;
+                d.light_preview = def.light_preview;
             }
             Tab::Audio => {
                 d.audio.mic_device = def.audio.mic_device;
@@ -355,6 +356,7 @@ impl App {
         section(ui, "Live");
         ui.checkbox(&mut self.draft.confirm_stop_stream, "Demander confirmation avant d'arrêter le streaming");
         ui.checkbox(&mut self.draft.auto_hide_preview, "Pendant un live, mettre l'aperçu en pause quand MyStream n'est pas au premier plan (allège la carte graphique en jeu)");
+        ui.checkbox(&mut self.draft.light_preview, "Pendant un live, aperçu à 30 images par seconde (moins de processeur ; le live garde sa cadence)");
         ui.checkbox(&mut self.draft.minimize_to_tray, "Réduire dans la zone de notification (près de l'horloge)");
         section(ui, "Mises à jour");
         ui.checkbox(&mut self.draft.auto_update, "Installer automatiquement les mises à jour");

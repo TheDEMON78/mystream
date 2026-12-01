@@ -68,6 +68,8 @@ pub struct DestStatus {
     pub source_kbps: f32,
     /// Reprises sur image clé après des images perdues (envoi trop lent vers la plateforme).
     pub resyncs: u32,
+    /// Dernière image sautée : l'alerte ne concerne que les dernières secondes.
+    pub last_drop: Option<Instant>,
 }
 
 impl DestStatus {
@@ -168,6 +170,7 @@ impl Hub {
                 retry_at: None,
                 source_kbps: 0.0,
                 resyncs: 0,
+                last_drop: None,
             }));
             let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)) };
             let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), stop: stop.clone(), tls_error: Default::default(), kbps };
@@ -454,7 +457,11 @@ impl Relay {
             // Le son n'est jamais sauté.
             let lag = tag.at.elapsed();
             if tag.kind == 9 && base.is_some() && !need_key && lag > LATE && tag.disposable {
-                self.status.lock().resyncs += 1;
+                {
+                    let mut st = self.status.lock();
+                    st.resyncs += 1;
+                    st.last_drop = Some(Instant::now());
+                }
                 diag.dropped += 1;
                 continue;
             }
@@ -468,8 +475,17 @@ impl Relay {
                 }
             }
             if need_key && tag.kind == 9 && !tag.key && base.is_some() {
-                self.status.lock().resyncs += 1;
+                {
+                    let mut st = self.status.lock();
+                    st.resyncs += 1;
+                    st.last_drop = Some(Instant::now());
+                }
                 diag.dropped += 1;
+            }
+            // Au démarrage, on part d'une image clé récente : ce qui s'est accumulé pendant
+            // la connexion à la plateforme est ignoré (ni retard, ni images « sautées »).
+            if base.is_none() && tag.key && lag > LATE {
+                continue;
             }
             if need_key && !tag.key {
                 // Au démarrage on attend la première image clé ; ensuite, seule l'image attend.

@@ -180,6 +180,8 @@ pub struct Compositor {
     vertices: wgpu::Buffer,
     readbacks: Vec<Readback>,
     in_flight: VecDeque<usize>,
+    /// Images NV12 réutilisées (une image 1080p fait 3 Mo : on n'en réserve pas une neuve à chaque fois).
+    pool: Vec<std::sync::Arc<Vec<u8>>>,
     y_stride: u32,
     uv_stride: u32,
 }
@@ -370,6 +372,7 @@ impl Compositor {
             vertices,
             readbacks,
             in_flight: VecDeque::new(),
+            pool: Vec::new(),
             y_stride,
             uv_stride,
         }
@@ -508,7 +511,7 @@ impl Compositor {
     /// Compose une image (et l'aperçu du mode studio s'il est fourni). Avec `readback`,
     /// convertit l'image à l'antenne en NV12 et lance sa relecture ; renvoie
     /// l'image NV12 la plus récente déjà relue, s'il y en a une.
-    pub fn render(&mut self, program: &[DrawItem], studio: Option<&[DrawItem]>, frames: &HashMap<u64, Arc<Frame>>, readback: bool) -> Option<Vec<u8>> {
+    pub fn render(&mut self, program: &[DrawItem], studio: Option<&[DrawItem]>, frames: &HashMap<u64, Arc<Frame>>, readback: bool) -> Option<std::sync::Arc<Vec<u8>>> {
         for item in program.iter().chain(studio.unwrap_or(&[])) {
             if let Some(f) = frames.get(&item.source) {
                 self.upload(item.source, f);
@@ -570,13 +573,17 @@ impl Compositor {
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
 
-        // Image relue la plus récente (les plus anciennes, s'il y en a plusieurs, sont libérées).
-        let mut out = None;
+        // Image relue la plus récente : les plus anciennes, s'il y en a plusieurs, sont
+        // libérées sans être copiées.
+        let mut newest = None;
         while let Some(&slot) = self.in_flight.front() {
             match self.readbacks[slot].state.load(Ordering::Acquire) {
                 READY => {
                     self.in_flight.pop_front();
-                    out = Some(self.extract(slot));
+                    if let Some(old) = newest.replace(slot) {
+                        self.readbacks[old].buffer.unmap();
+                        self.readbacks[old].state.store(FREE, Ordering::Release);
+                    }
                 }
                 FREE => {
                     self.in_flight.pop_front();
@@ -584,14 +591,20 @@ impl Compositor {
                 _ => break,
             }
         }
-        out
+        newest.map(|slot| self.extract(slot))
     }
 
     /// Copie le NV12 sans les marges d'alignement des lignes, puis libère le tampon.
-    fn extract(&self, slot: usize) -> Vec<u8> {
-        let r = &self.readbacks[slot];
+    fn extract(&mut self, slot: usize) -> std::sync::Arc<Vec<u8>> {
         let (w, h) = (self.width as usize, self.height as usize);
-        let mut out = Vec::with_capacity(w * h * 3 / 2);
+        // Une image du stock que plus personne n'utilise (FFmpeg l'a envoyée), sinon une neuve.
+        let mut arc = match self.pool.iter().position(|a| std::sync::Arc::strong_count(a) == 1) {
+            Some(i) => self.pool.swap_remove(i),
+            None => std::sync::Arc::new(Vec::with_capacity(w * h * 3 / 2)),
+        };
+        let out = std::sync::Arc::get_mut(&mut arc).expect("image du stock libre");
+        out.clear();
+        let r = &self.readbacks[slot];
         if let Ok(data) = r.buffer.slice(..).get_mapped_range() {
             for row in 0..h {
                 let start = row * self.y_stride as usize;
@@ -605,6 +618,9 @@ impl Compositor {
         }
         r.buffer.unmap();
         r.state.store(FREE, Ordering::Release);
-        out
+        if self.pool.len() < 12 {
+            self.pool.push(arc.clone());
+        }
+        arc
     }
 }

@@ -163,7 +163,7 @@ fn video_args(enc: &str, kbps: u32, fps: u32, preset: &str) -> Vec<String> {
     let gop = (fps * 2).to_string();
     let mut a: Vec<&str> = match enc {
         // Image clé toutes les 2 s exactement (pas d'image clé en plus aux changements de scène).
-        "h264_nvenc" => vec!["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-multipass", "qres", "-bf", "2", "-no-scenecut", "1", "-profile:v", "high"],
+        "h264_nvenc" => vec!["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-multipass", "qres", "-spatial-aq", "1", "-bf", "2", "-no-scenecut", "1", "-profile:v", "high"],
         "h264_qsv" => vec!["-c:v", enc, "-preset", "medium", "-profile:v", "high"],
         "h264_amf" => vec!["-c:v", enc, "-usage", "transcoding", "-quality", "quality", "-rc", "cbr", "-profile:v", "high"],
         "h264_videotoolbox" => vec!["-c:v", enc, "-realtime", "1"],

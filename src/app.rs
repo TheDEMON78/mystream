@@ -1921,6 +1921,8 @@ impl eframe::App for App {
         let (focused, minimized) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().minimized.unwrap_or(false)));
         let paused = minimized || (self.project.settings.auto_hide_preview && self.live(Kind::Stream) && !focused);
         self.shared.preview_paused.store(paused, std::sync::atomic::Ordering::Relaxed);
+        let light = self.project.settings.light_preview && self.live(Kind::Stream);
+        self.shared.preview_light.store(light, std::sync::atomic::Ordering::Relaxed);
         self.tray_tick(ctx, minimized);
         self.sync_runtimes();
         self.poll_outputs();

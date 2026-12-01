@@ -281,6 +281,8 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// Pendant un live, ne plus redessiner l'aperçu quand MyStream n'est pas au premier plan.
     pub auto_hide_preview: bool,
+    /// Pendant un live, aperçu à 30 i/s : moins de processeur, le flux garde sa cadence.
+    pub light_preview: bool,
     /// Disposition des docks, barre « En direct », assistant.
     pub ui: UiSettings,
 }
@@ -389,6 +391,7 @@ impl Default for Settings {
             confirm_stop_stream: true,
             minimize_to_tray: false,
             auto_hide_preview: true,
+            light_preview: true,
             ui: UiSettings::default(),
         }
     }

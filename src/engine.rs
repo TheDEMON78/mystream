@@ -40,6 +40,8 @@ pub struct Shared {
     /// Aperçu en pause (live en cours, MyStream pas au premier plan) : l'interface
     /// n'est plus redessinée à chaque image, ce qui allège la carte graphique en jeu.
     pub preview_paused: std::sync::atomic::AtomicBool,
+    /// Aperçu allégé pendant un live : interface redessinée à 30 i/s au plus (le flux garde sa cadence).
+    pub preview_light: std::sync::atomic::AtomicBool,
 }
 
 /// Transition : la scène précédente (figée au moment du changement) laisse place à la nouvelle.
@@ -206,7 +208,7 @@ impl Engine {
                         // Une image par période, toujours : si la relecture n'est pas prête,
                         // on renvoie la précédente pour garder la cadence (et la synchro du son).
                         if let Some(f) = nv12 {
-                            last = Some(Arc::new(f));
+                            last = Some(f);
                         }
                         if let Some(f) = &last {
                             let outputs = shared.outputs.lock();
@@ -235,6 +237,8 @@ impl Engine {
                     }
                     if shared.preview_paused.load(Ordering::Relaxed) {
                         ctx.request_repaint_after(Duration::from_millis(250));
+                    } else if shared.preview_light.load(Ordering::Relaxed) {
+                        ctx.request_repaint_after(Duration::from_millis(33));
                     } else {
                         ctx.request_repaint();
                     }

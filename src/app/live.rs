@@ -358,8 +358,12 @@ impl App {
                 ui.label(RichText::new(r).small().color(theme::DANGER));
             }
             // Moins de 80 % du flux passe, ou des images sautent : l'envoi vers cette plateforme ne suit pas.
-            let behind = st.source_kbps > 0.0 && st.kbps > 0.0 && st.kbps < st.source_kbps * 0.8;
-            if st.state == State::Live && (st.resyncs > 0 || behind) {
+            // Seulement ce qui se passe maintenant : images sautées dans les 10 dernières secondes,
+            // ou débit envoyé nettement sous le débit à envoyer (une fois la connexion installée).
+            let settled = st.live_since.is_some_and(|t| t.elapsed() > Duration::from_secs(10));
+            let behind = settled && st.source_kbps > 0.0 && st.kbps > 0.0 && st.kbps < st.source_kbps * 0.8;
+            let recent = st.last_drop.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+            if st.state == State::Live && (recent || behind) {
                 slow.push((st.label.clone(), st.kbps, st.source_kbps));
             }
         }
