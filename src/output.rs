@@ -225,13 +225,17 @@ impl Output {
         let size = format!("{width}x{height}");
         let rate = fps.to_string();
         args.extend(
-            ["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate, "-i", "pipe:0"]
+            // Images datées à leur arrivée (horloge réelle) : si le PC en saute, la vidéo
+            // reste synchronisée avec le son au lieu de prendre du retard.
+            ["-use_wallclock_as_timestamps", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate, "-i", "pipe:0"]
                 .into_iter()
                 .map(String::from),
         );
         let audio_url = format!("tcp://127.0.0.1:{port}");
         args.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url].into_iter().map(String::from));
         args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
+        // Cadence constante en sortie : une image manquante est remplacée par la précédente.
+        args.extend(["-fps_mode", "cfr", "-r", &rate].into_iter().map(String::from));
         let (target, file) = match kind {
             Kind::Stream => {
                 args.extend(video_args(&encoder, s.stream.video_bitrate, fps, &s.stream.preset));

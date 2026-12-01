@@ -798,3 +798,54 @@ mod essai_reconnexion {
         assert!(dur > 6.0);
     }
 }
+
+#[cfg(test)]
+mod essai_qualite {
+    use super::*;
+
+    /// 1080p60 avec images B, 20 s : la sortie doit garder toutes les images, sans saut d'horodatage.
+    #[test]
+    #[ignore]
+    fn flux_intact() {
+        let dir = std::env::temp_dir().join("mystream-relais");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("qualite.flv");
+        let src = dir.join("source.flv");
+        let _ = std::fs::remove_file(&out);
+        let mut server = crate::output::ffmpeg_command()
+            .args(["-hide_banner", "-loglevel", "warning", "-listen", "1", "-i", "rtmp://127.0.0.1:19371/app/k", "-c", "copy", "-y"])
+            .arg(&out)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19371/app".into(), key: "k".into(), enabled: true };
+        let hub = Hub::start(listener, vec![d]);
+        // Même flux envoyé au relais et gardé en fichier pour comparer.
+        let mut enc = crate::output::ffmpeg_command()
+            .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
+            .args(["-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "2", "-g", "120", "-b:v", "6000k", "-c:a", "aac", "-b:a", "160k"])
+            .args(["-flvflags", "no_duration_filesize", "-f", "tee", "-map", "0:v", "-map", "1:a"])
+            .arg(format!("[f=flv:flvflags=no_duration_filesize]tcp://127.0.0.1:{port}|[f=flv]{}", src.display()))
+            .spawn()
+            .unwrap();
+        enc.wait().unwrap();
+        let _ = server.wait();
+        eprintln!("{:?}", hub.statuses()[0]);
+        let count = |f: &std::path::Path, stream: &str| {
+            let o = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=dts_time,flags", "-of", "csv=p=0"]).arg(f).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).lines().map(|l| l.split(',').next().unwrap_or("0").parse::<f64>().unwrap_or(-1.0)).collect::<Vec<_>>()
+        };
+        for s in ["v", "a"] {
+            let a = count(&src, s);
+            let b = count(&out, s);
+            let max_gap = b.windows(2).map(|w| w[1] - w[0]).fold(0.0f64, f64::max);
+            let back = b.windows(2).filter(|w| w[1] < w[0]).count();
+            eprintln!("{s} : source {} paquets, relayé {} ; plus grand écart {max_gap:.3} s ; retours en arrière {back}", a.len(), b.len());
+            assert!(b.len() + if s == "v" { 0 } else { 3 } >= a.len().saturating_sub(5));
+            assert!(max_gap < 0.1);
+            assert_eq!(back, 0);
+        }
+    }
+}
