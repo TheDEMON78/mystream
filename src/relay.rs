@@ -714,9 +714,9 @@ mod essai {
                     .spawn()
                     .unwrap(),
             );
-            dests.push(Destination { platform: "custom".into(), name: format!("Local {i}"), server: format!("rtmp://127.0.0.1:{port}/app"), key: format!("cle{i}"), enabled: true });
+            dests.push(Destination { platform: "custom".into(), name: format!("Local {i}"), server: format!("rtmp://127.0.0.1:{port}/app"), key: format!("cle{i}"), enabled: true, video_bitrate: 0 });
         }
-        dests.push(Destination { platform: "custom".into(), name: "Mort".into(), server: "rtmp://127.0.0.1:19359/app".into(), key: "x".into(), enabled: true });
+        dests.push(Destination { platform: "custom".into(), name: "Mort".into(), server: "rtmp://127.0.0.1:19359/app".into(), key: "x".into(), enabled: true, video_bitrate: 0 });
         std::thread::sleep(Duration::from_millis(800));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -794,7 +794,7 @@ mod essai_rtmps {
         std::thread::sleep(Duration::from_millis(800));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "kick".into(), name: String::new(), server: "rtmps://localhost:19443".into(), key: "secret".into(), enabled: true };
+        let d = Destination { platform: "kick".into(), name: String::new(), server: "rtmps://localhost:19443".into(), key: "secret".into(), enabled: true, video_bitrate: 0 };
         assert_eq!(d.url(), "rtmps://localhost:19443/app/secret");
         let hub = Hub::start(listener, vec![d]);
         let mut enc = crate::output::ffmpeg_command()
@@ -839,7 +839,7 @@ mod essai_reconnexion {
         std::thread::sleep(Duration::from_millis(600));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19361/app".into(), key: "k".into(), enabled: true };
+        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19361/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
         let hub = Hub::start(listener, vec![d]);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
@@ -891,7 +891,7 @@ mod essai_qualite {
         std::thread::sleep(Duration::from_millis(600));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19371/app".into(), key: "k".into(), enabled: true };
+        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19371/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
         let hub = Hub::start(listener, vec![d]);
         // Même flux envoyé au relais et gardé en fichier pour comparer.
         let mut enc = crate::output::ffmpeg_command()
@@ -944,7 +944,7 @@ mod essai_lent {
         std::thread::sleep(Duration::from_millis(300));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "custom".into(), name: "Lent".into(), server: "rtmp://127.0.0.1:19391/app".into(), key: "k".into(), enabled: true };
+        let d = Destination { platform: "custom".into(), name: "Lent".into(), server: "rtmp://127.0.0.1:19391/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
         let hub = Hub::start(listener, vec![d]);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
