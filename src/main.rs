@@ -14,6 +14,7 @@ mod engine;
 mod model;
 mod obs_import;
 mod output;
+mod perf;
 mod relay;
 mod accounts;
 mod overlay;
@@ -75,6 +76,7 @@ fn panic_hook() {
 fn main() -> eframe::Result {
     init_logs();
     panic_hook();
+    perf::boost_process();
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()

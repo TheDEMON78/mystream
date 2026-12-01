@@ -437,6 +437,27 @@ impl App {
             ui.end_row();
         });
         hint(ui, "Twitch accepte jusqu'à 6 000 kb/s (8 000 pour les partenaires), Kick jusqu'à 8 000 kb/s.");
+        // Débit trop haut pour une plateforme utilisée : elle coupe ou dégrade le live.
+        let platforms: Vec<String> = if d.stream.service == "multi" {
+            d.multistream.destinations.iter().filter(|x| x.enabled).map(|x| x.platform.clone()).collect()
+        } else {
+            vec![d.stream.service.clone()]
+        };
+        let limit = platforms.iter().filter_map(|p| match p.as_str() {
+            "twitch" => Some(6000),
+            "kick" => Some(8000),
+            "youtube" => Some(51000),
+            _ => None,
+        }).min();
+        if let Some(max) = limit.filter(|m| d.stream.video_bitrate > *m) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(format!("{} kb/s, c'est plus que ce qu'accepte une de vos plateformes ({max} kb/s) : elle risque de couper ou de saccader.", d.stream.video_bitrate)).size(12.0).color(theme::DANGER));
+                if ui.button(format!("Régler sur {max} kb/s")).clicked() {
+                    d.stream.video_bitrate = max;
+                }
+            });
+        }
     }
 
     fn tab_multistream(&mut self, ui: &mut egui::Ui) {

@@ -165,6 +165,7 @@ impl Engine {
         let thread = std::thread::Builder::new()
             .name("rendu".into())
             .spawn(move || {
+                crate::perf::boost_thread();
                 let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
                 let mut next = Instant::now();
                 let mut window = (Instant::now(), 0u32);

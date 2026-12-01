@@ -335,6 +335,11 @@ impl App {
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let source = hub.source_kbps();
+        if source > 0.0 {
+            ui.label(RichText::new(format!("Flux encodé : {source:.0} kb/s, envoyé en entier à chaque plateforme")).small().color(theme::MUTED));
+        }
+        let mut slow = false;
         for (i, st) in hub.statuses().iter().enumerate() {
             use crate::relay::State;
             let color = match st.state {
@@ -355,6 +360,19 @@ impl App {
             if let Some(r) = st.reason.as_ref().filter(|_| st.state != State::Live) {
                 ui.label(RichText::new(r).small().color(theme::DANGER));
             }
+            // Moins de 80 % du flux passe, ou des images sautent : la connexion ne suit pas.
+            slow |= st.state == State::Live && (st.resyncs > 0 || (source > 0.0 && st.kbps > 0.0 && st.kbps < source * 0.8));
+        }
+        if slow {
+            let n = hub.statuses().len().max(1) as f32;
+            ui.label(
+                RichText::new(format!(
+                    "Votre connexion n'arrive pas à envoyer {source:.0} kb/s à chaque plateforme ({:.1} Mb/s au total) : baissez le débit vidéo (Paramètres > Stream).",
+                    source * n / 1000.0
+                ))
+                .small()
+                .color(theme::DANGER),
+            );
         }
         ui.add_space(4.0);
         theme::line(ui);

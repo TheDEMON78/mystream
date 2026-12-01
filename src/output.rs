@@ -81,7 +81,8 @@ fn command() -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW : pas de console qui s'ouvre
+        // CREATE_NO_WINDOW (pas de console) + ABOVE_NORMAL_PRIORITY_CLASS (garde la cadence en jeu).
+        c.creation_flags(0x0800_0000 | 0x0000_8000);
     }
     c
 }
@@ -297,6 +298,7 @@ impl Output {
         args.push(target);
 
         let mut child = command().args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("FFmpeg introuvable")?;
+        crate::perf::boost_child(&child);
         let stats = Arc::new(Mutex::new(Stats::default()));
 
         // Vidéo : tampon de 3 images ; si FFmpeg prend du retard, l'image est comptée perdue.
@@ -367,7 +369,7 @@ impl Output {
         if !secret.is_empty() {
             line = line.replace(&secret, "***"); // jamais la clé de stream dans le journal
         }
-        for k in secrets.iter().filter(|k| !k.is_empty()) {
+        for k in secrets.iter().filter(|k| k.len() >= 6) {
             line = line.replace(k.as_str(), "***");
         }
         log::info!("{} démarré ({encoder}) : {line}", kind.label());

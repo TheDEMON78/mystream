@@ -55,8 +55,8 @@ impl DestStatus {
     pub fn text(&self) -> String {
         match self.state {
             State::Connecting => "Connexion…".into(),
-            State::Live if self.resyncs > 0 => format!("En direct · {:.0} kb/s · {} saut(s) d'images", self.kbps, self.resyncs),
-            State::Live => format!("En direct · {:.0} kb/s", self.kbps),
+            State::Live if self.resyncs > 0 => format!("En direct · {:.0} kb/s envoyés · {} saut(s) d'images", self.kbps, self.resyncs),
+            State::Live => format!("En direct · {:.0} kb/s envoyés", self.kbps),
             State::Retrying => {
                 let s = self.retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
                 format!("Nouvelle tentative dans {s} s")
@@ -95,6 +95,8 @@ struct Slot {
 pub struct Hub {
     slots: Vec<Slot>,
     stop: Arc<AtomicBool>,
+    /// Débit produit par l'encodeur (kb/s), à envoyer à chaque plateforme.
+    source_kbps: Arc<Mutex<f32>>,
 }
 
 impl Hub {
@@ -124,13 +126,19 @@ impl Hub {
             slots.push(slot);
         }
         let stop2 = stop.clone();
+        let source_kbps = Arc::new(Mutex::new(0.0f32));
+        let src2 = source_kbps.clone();
         std::thread::spawn(move || {
-            if let Err(e) = read_flv(listener, &cache, &senders, &stop2) {
+            if let Err(e) = read_flv(listener, &cache, &senders, &stop2, &src2) {
                 log::warn!("Multistream : flux interrompu ({e})");
             }
             // Fin du flux : les relais terminent proprement (les canaux se ferment).
         });
-        Self { slots, stop }
+        Self { slots, stop, source_kbps }
+    }
+
+    pub fn source_kbps(&self) -> f32 {
+        *self.source_kbps.lock()
     }
 
     pub fn statuses(&self) -> Vec<DestStatus> {
@@ -164,7 +172,8 @@ fn read_exact_or_end(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool>
 }
 
 /// Lit le FLV de l'encodeur balise par balise et le distribue.
-fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>, Arc<AtomicBool>)], stop: &AtomicBool) -> std::io::Result<()> {
+fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>, Arc<AtomicBool>)], stop: &AtomicBool, kbps: &Mutex<f32>) -> std::io::Result<()> {
+    let mut window = (Instant::now(), 0usize);
     let (sock, _) = listener.accept()?;
     let mut r = BufReader::with_capacity(1 << 20, sock);
     let mut head = [0u8; 9];
@@ -195,6 +204,12 @@ fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>
         let video_cfg = kind == 9 && size >= 2 && data[0] & 0x0f == 7 && data[1] == 0;
         let audio_cfg = kind == 8 && size >= 2 && data[0] >> 4 == 10 && data[1] == 0;
         let key = kind == 9 && size >= 1 && data[0] >> 4 == 1 && !video_cfg;
+        window.1 += size + 15;
+        let el = window.0.elapsed();
+        if el >= Duration::from_secs(2) {
+            *kbps.lock() = window.1 as f32 * 8.0 / 1000.0 / el.as_secs_f32();
+            window = (Instant::now(), 0);
+        }
         let tag = Tag { kind, ts, data: data.into(), key };
         {
             let mut c = cache.lock();
@@ -324,7 +339,13 @@ impl Relay {
         let mut base: Option<u32> = None;
         let mut need_key = true;
         let mut checked = Instant::now();
+        let mut window = (Instant::now(), 0usize);
         loop {
+            let el = window.0.elapsed();
+            if el >= Duration::from_secs(2) {
+                self.status.lock().kbps = window.1 as f32 * 8.0 / 1000.0 / el.as_secs_f32();
+                window = (Instant::now(), 0);
+            }
             if checked.elapsed() > Duration::from_millis(500) {
                 checked = Instant::now();
                 if exited() {
@@ -383,6 +404,7 @@ impl Relay {
             if write_tag(&mut stdin, &tag, tag.ts - b).is_err() {
                 return End::Failed("La plateforme a coupé la connexion.".into());
             }
+            window.1 += tag.data.len() + 15;
         }
     }
 
@@ -413,10 +435,11 @@ impl Relay {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("FFmpeg introuvable ({e})"))?;
+        crate::perf::boost_child(&child);
         let stdin = child.stdin.take().ok_or("FFmpeg sans entrée")?;
         let err = child.stderr.take().ok_or("FFmpeg sans sortie")?;
         let (status, log) = (self.status.clone(), log.clone());
-        let secret = self.dest.key.trim().to_string();
+        let secret = Some(self.dest.key.trim().to_string()).filter(|k| k.len() >= 6).unwrap_or_default();
         std::thread::spawn(move || {
             let mut r = BufReader::new(err);
             let mut buf = Vec::new();
@@ -429,13 +452,6 @@ impl Relay {
                         s.state = State::Live;
                         s.reason = None;
                         s.live_since = Some(Instant::now());
-                    }
-                    if let Some(i) = line.find("bitrate=") {
-                        let v = line[i + 8..].trim_start();
-                        let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-                        if let Ok(k) = num.parse() {
-                            s.kbps = k;
-                        }
                     }
                     drop(s);
                     let mut l = log.lock();
@@ -830,6 +846,9 @@ mod essai_qualite {
             .arg(format!("[f=flv:flvflags=no_duration_filesize]tcp://127.0.0.1:{port}|[f=flv]{}", src.display()))
             .spawn()
             .unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        eprintln!("source {:.0} kb/s, envoyé {:.0} kb/s", hub.source_kbps(), hub.statuses()[0].kbps);
+        assert!((hub.statuses()[0].kbps - hub.source_kbps()).abs() < hub.source_kbps() * 0.2);
         enc.wait().unwrap();
         let _ = server.wait();
         eprintln!("{:?}", hub.statuses()[0]);

@@ -382,6 +382,7 @@ impl Mixer {
         std::thread::Builder::new()
             .name("mixeur".into())
             .spawn(move || {
+                crate::perf::boost_thread();
                 let period = Duration::from_millis(10);
                 let mut next = Instant::now() + period;
                 let mut dynamics: HashMap<u64, Dynamics> = HashMap::new();
