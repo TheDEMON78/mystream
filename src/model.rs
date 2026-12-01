@@ -130,11 +130,13 @@ pub struct Destination {
     pub server: String,
     pub key: String,
     pub enabled: bool,
+    /// Débit vidéo propre à cette plateforme (kb/s) ; 0 = le débit de Paramètres > Stream.
+    pub video_bitrate: u32,
 }
 
 impl Default for Destination {
     fn default() -> Self {
-        Self { platform: "custom".into(), name: String::new(), server: String::new(), key: String::new(), enabled: true }
+        Self { platform: "custom".into(), name: String::new(), server: String::new(), key: String::new(), enabled: true, video_bitrate: 0 }
     }
 }
 
@@ -168,6 +170,22 @@ impl Destination {
             server.push_str("/app");
         }
         format!("{server}/{}", self.key.trim())
+    }
+
+    /// Débit vidéo effectif.
+    pub fn bitrate(&self, common: u32) -> u32 {
+        if self.video_bitrate > 0 { self.video_bitrate } else { common }
+    }
+
+    /// Débit maximum accepté par la plateforme (kb/s), si elle en a un.
+    pub fn max_bitrate(&self) -> Option<u32> {
+        match self.platform.as_str() {
+            "twitch" => Some(6000),
+            "kick" => Some(8000),
+            "youtube" => Some(51000),
+            "facebook" => Some(9000),
+            _ => None,
+        }
     }
 
     pub fn ready(&self) -> bool {

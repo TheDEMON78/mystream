@@ -49,6 +49,8 @@ pub struct DestStatus {
     pub live_since: Option<Instant>,
     pub reconnects: u32,
     pub retry_at: Option<Instant>,
+    /// Débit de l'encodage envoyé à cette plateforme (kb/s).
+    pub source_kbps: f32,
     /// Reprises sur image clé après des images perdues (envoi trop lent vers la plateforme).
     pub resyncs: u32,
 }
@@ -57,8 +59,10 @@ impl DestStatus {
     pub fn text(&self) -> String {
         match self.state {
             State::Connecting => "Connexion…".into(),
-            State::Live if self.resyncs > 0 => format!("En direct · {:.0} kb/s envoyés · {} saut(s) d'images", self.kbps, self.resyncs),
-            State::Live => format!("En direct · {:.0} kb/s envoyés", self.kbps),
+            State::Live => {
+                let sent = if self.source_kbps > 0.0 { format!("{:.0} / {:.0} kb/s envoyés", self.kbps, self.source_kbps) } else { format!("{:.0} kb/s envoyés", self.kbps) };
+                if self.resyncs > 0 { format!("En direct · {sent} · {} saut(s) d'images", self.resyncs) } else { format!("En direct · {sent}") }
+            }
             State::Retrying => {
                 let s = self.retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
                 format!("Nouvelle tentative dans {s} s")
@@ -121,6 +125,7 @@ impl Hub {
                 live_since: None,
                 reconnects: 0,
                 retry_at: None,
+                source_kbps: 0.0,
                 resyncs: 0,
             }));
             let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)), child: Arc::new(Mutex::new(None)) };
@@ -146,7 +151,15 @@ impl Hub {
     }
 
     pub fn statuses(&self) -> Vec<DestStatus> {
-        self.slots.iter().map(|s| s.status.lock().clone()).collect()
+        let src = self.source_kbps();
+        self.slots
+            .iter()
+            .map(|s| {
+                let mut st = s.status.lock().clone();
+                st.source_kbps = src;
+                st
+            })
+            .collect()
     }
 
     /// Relance tout de suite une destination en attente ou abandonnée.
@@ -163,6 +176,37 @@ impl Hub {
             if let Some(c) = s.child.lock().as_mut() {
                 let _ = c.kill();
             }
+        }
+    }
+}
+
+/// Les relais de tous les encodages (un par débit différent).
+pub struct Relays {
+    hubs: Vec<Hub>,
+}
+
+impl Relays {
+    pub fn new(hubs: Vec<Hub>) -> Self {
+        Self { hubs }
+    }
+
+    pub fn statuses(&self) -> Vec<DestStatus> {
+        self.hubs.iter().flat_map(|h| h.statuses()).collect()
+    }
+
+    pub fn retry(&self, mut index: usize) {
+        for h in &self.hubs {
+            let n = h.slots.len();
+            if index < n {
+                return h.retry(index);
+            }
+            index -= n;
+        }
+    }
+
+    pub fn kill(&self) {
+        for h in &self.hubs {
+            h.kill();
         }
     }
 }

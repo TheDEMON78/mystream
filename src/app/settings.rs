@@ -404,7 +404,14 @@ impl App {
         if d.stream.service == "multi" {
             let n = d.multistream.destinations.iter().filter(|x| x.enabled).count();
             hint(ui, &format!("MyStream encode le live une seule fois et l'envoie lui-même à chaque plateforme, sans réencodage : plus besoin de l'application Restream. {n} plateforme(s) activée(s)."));
-            hint(ui, &format!("Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {:.1} Mb/s en envoi.", (d.stream.video_bitrate + d.stream.audio_bitrate) as f32 * n.max(1) as f32 / 1000.0 * 1.2));
+            let total: u32 = d.multistream.destinations.iter().filter(|x| x.enabled).map(|x| x.bitrate(d.stream.video_bitrate) + d.stream.audio_bitrate).sum();
+            let encodes = {
+                let mut r: Vec<u32> = d.multistream.destinations.iter().filter(|x| x.enabled).map(|x| x.bitrate(d.stream.video_bitrate)).collect();
+                r.sort();
+                r.dedup();
+                r.len()
+            };
+            hint(ui, &format!("Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {:.1} Mb/s en envoi. {}", total as f32 / 1000.0 * 1.2, if encodes > 1 { format!("{encodes} débits différents : {encodes} encodages (carte graphique un peu plus sollicitée).") } else { String::new() }));
             open_multi = ui.button("🔀  Choisir les plateformes (onglet Multistream)").clicked();
         }
         if open_multi {
@@ -438,17 +445,12 @@ impl App {
         });
         hint(ui, "Twitch accepte jusqu'à 6 000 kb/s (8 000 pour les partenaires), Kick jusqu'à 8 000 kb/s.");
         // Débit trop haut pour une plateforme utilisée : elle coupe ou dégrade le live.
-        let platforms: Vec<String> = if d.stream.service == "multi" {
-            d.multistream.destinations.iter().filter(|x| x.enabled).map(|x| x.platform.clone()).collect()
+        // En multistream, seules les plateformes sans débit propre suivent ce réglage.
+        let limit = if d.stream.service == "multi" {
+            d.multistream.destinations.iter().filter(|x| x.enabled && x.video_bitrate == 0).filter_map(|x| x.max_bitrate()).min()
         } else {
-            vec![d.stream.service.clone()]
+            crate::model::Destination::new(&d.stream.service).max_bitrate()
         };
-        let limit = platforms.iter().filter_map(|p| match p.as_str() {
-            "twitch" => Some(6000),
-            "kick" => Some(8000),
-            "youtube" => Some(51000),
-            _ => None,
-        }).min();
         if let Some(max) = limit.filter(|m| d.stream.video_bitrate > *m) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -473,6 +475,7 @@ impl App {
         hint(ui, "MyStream envoie le live directement à plusieurs plateformes en même temps, sans réencodage (comme l'application Restream, mais intégré). Une plateforme qui tombe ne coupe pas les autres et se reconnecte toute seule.");
         section(ui, "Plateformes");
         let mut remove = None;
+        let common = self.draft.stream.video_bitrate;
         let twitch_connected = crate::accounts::account("twitch").connected();
         let kick_connected = crate::accounts::account("kick").connected();
         for (i, d) in self.draft.multistream.destinations.iter_mut().enumerate() {
@@ -511,7 +514,28 @@ impl App {
                         };
                         ui.add(egui::TextEdit::singleline(&mut d.key).password(true).hint_text(key_hint).desired_width(300.0));
                         ui.end_row();
+                        ui.label("Débit vidéo");
+                        ui.horizontal(|ui| {
+                            let mut own = d.video_bitrate > 0;
+                            if ui.checkbox(&mut own, "Propre à cette plateforme").changed() {
+                                d.video_bitrate = if own { d.max_bitrate().unwrap_or(common).min(common.max(d.max_bitrate().unwrap_or(common))) } else { 0 };
+                            }
+                            if own {
+                                ui.add(egui::DragValue::new(&mut d.video_bitrate).range(500..=50000).speed(50).suffix(" kb/s"));
+                            } else {
+                                ui.label(RichText::new(format!("comme Paramètres > Stream : {common} kb/s")).size(12.0).color(theme::MUTED));
+                            }
+                        });
+                        ui.end_row();
                     });
+                    if let Some(max) = d.max_bitrate().filter(|m| d.bitrate(common) > *m) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("{} accepte au plus {max} kb/s : au-delà, le live risque de couper ou de saccader.", d.label())).size(12.0).color(theme::DANGER));
+                            if ui.button(format!("Régler sur {max} kb/s")).clicked() {
+                                d.video_bitrate = max;
+                            }
+                        });
+                    }
                     match d.platform.as_str() {
                         "twitch" => hint(ui, "Clé : dashboard.twitch.tv > Paramètres > Streaming. Avec votre compte Twitch connecté (plus bas), laissez-la vide : MyStream la récupère tout seul."),
                         "kick" if kick_connected => hint(ui, "Compte Kick connecté : MyStream récupère le serveur et la clé actuels à chaque live, rien à recopier."),

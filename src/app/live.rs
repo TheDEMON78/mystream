@@ -176,7 +176,7 @@ impl App {
     }
 
     /// Relais du multistream intégré pendant le live.
-    pub(super) fn relays(&self) -> Option<Arc<crate::relay::Hub>> {
+    pub(super) fn relays(&self) -> Option<Arc<crate::relay::Relays>> {
         self.shared.outputs.lock().get(&crate::engine::key(Kind::Stream)).and_then(|o| o.relays.clone())
     }
 
@@ -335,12 +335,9 @@ impl App {
             return;
         };
         ui.ctx().request_repaint_after(Duration::from_secs(1));
-        let source = hub.source_kbps();
-        if source > 0.0 {
-            ui.label(RichText::new(format!("Flux encodé : {source:.0} kb/s, envoyé en entier à chaque plateforme")).small().color(theme::MUTED));
-        }
-        let mut slow = false;
-        for (i, st) in hub.statuses().iter().enumerate() {
+        let statuses = hub.statuses();
+        let mut slow: Vec<(String, f32, f32)> = Vec::new();
+        for (i, st) in statuses.iter().enumerate() {
             use crate::relay::State;
             let color = match st.state {
                 State::Live => theme::SUCCESS,
@@ -360,15 +357,20 @@ impl App {
             if let Some(r) = st.reason.as_ref().filter(|_| st.state != State::Live) {
                 ui.label(RichText::new(r).small().color(theme::DANGER));
             }
-            // Moins de 80 % du flux passe, ou des images sautent : la connexion ne suit pas.
-            slow |= st.state == State::Live && (st.resyncs > 0 || (source > 0.0 && st.kbps > 0.0 && st.kbps < source * 0.8));
+            // Moins de 80 % du flux passe, ou des images sautent : l'envoi vers cette plateforme ne suit pas.
+            let behind = st.source_kbps > 0.0 && st.kbps > 0.0 && st.kbps < st.source_kbps * 0.8;
+            if st.state == State::Live && (st.resyncs > 0 || behind) {
+                slow.push((st.label.clone(), st.kbps, st.source_kbps));
+            }
         }
-        if slow {
-            let n = hub.statuses().len().max(1) as f32;
+        if !slow.is_empty() {
+            let names: Vec<String> = slow.iter().map(|(l, _, _)| l.clone()).collect();
+            let total: f32 = statuses.iter().map(|s| s.source_kbps).sum();
             ui.label(
                 RichText::new(format!(
-                    "Votre connexion n'arrive pas à envoyer {source:.0} kb/s à chaque plateforme ({:.1} Mb/s au total) : baissez le débit vidéo (Paramètres > Stream).",
-                    source * n / 1000.0
+                    "L'envoi vers {} ne suit pas ({:.1} Mb/s à envoyer au total). Vérifiez votre débit d'envoi (test de débit), ou baissez le débit de cette plateforme (Paramètres > Multistream).",
+                    names.join(" et "),
+                    total / 1000.0
                 ))
                 .small()
                 .color(theme::DANGER),

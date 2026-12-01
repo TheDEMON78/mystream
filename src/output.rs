@@ -56,7 +56,7 @@ pub struct Output {
     child: Arc<Mutex<Child>>,
     audio_stop: Arc<std::sync::atomic::AtomicBool>,
     /// Multistream intégré : un relais par plateforme.
-    pub relays: Option<Arc<crate::relay::Hub>>,
+    pub relays: Option<Arc<crate::relay::Relays>>,
 }
 
 /// FFmpeg : à côté de l'application, sinon celui du système.
@@ -212,12 +212,27 @@ impl Output {
                 return Err(anyhow!("Aucune plateforme prête : activez au moins une destination avec son serveur et sa clé (Paramètres > Multistream)."));
             }
             secrets = ready.iter().map(|d| d.key.trim().to_string()).collect();
-            let names: Vec<String> = ready.iter().map(|d| d.label()).collect();
-            let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le multistream")?;
-            let port = listener.local_addr()?.port();
-            relays = Some(Arc::new(crate::relay::Hub::start(listener, ready)));
-            log::info!("Multistream vers : {}", names.join(", "));
-            Some(format!("tcp://127.0.0.1:{port}"))
+            // Un encodage par débit : les plateformes au même débit partagent le même flux.
+            let mut groups: Vec<(u32, Vec<crate::model::Destination>)> = Vec::new();
+            for d in ready {
+                let kbps = d.bitrate(s.stream.video_bitrate);
+                match groups.iter_mut().find(|(k, _)| *k == kbps) {
+                    Some((_, g)) => g.push(d),
+                    None => groups.push((kbps, vec![d])),
+                }
+            }
+            let mut hubs = Vec::new();
+            let mut targets = Vec::new();
+            for (kbps, g) in groups {
+                let names: Vec<String> = g.iter().map(|d| d.label()).collect();
+                let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le multistream")?;
+                let port = listener.local_addr()?.port();
+                hubs.push(crate::relay::Hub::start(listener, g));
+                log::info!("Multistream à {kbps} kb/s vers : {}", names.join(", "));
+                targets.push((kbps, format!("tcp://127.0.0.1:{port}")));
+            }
+            relays = Some(Arc::new(crate::relay::Relays::new(hubs)));
+            Some(targets)
         } else {
             None
         };
@@ -245,10 +260,14 @@ impl Output {
         let audio_url = format!("tcp://127.0.0.1:{port}");
         args.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url].into_iter().map(String::from));
         args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
+        let mut extra: Vec<(u32, String)> = Vec::new();
         let (target, file) = match kind {
             Kind::Stream => {
-                args.extend(video_args(&encoder, s.stream.video_bitrate, fps, &s.stream.preset));
-                match target.or(multi_target) {
+                let mut multi = multi_target.unwrap_or_default();
+                let first = (!multi.is_empty()).then(|| multi.remove(0));
+                extra = multi;
+                args.extend(video_args(&encoder, first.as_ref().map(|f| f.0).unwrap_or(s.stream.video_bitrate), fps, &s.stream.preset));
+                match target.or(first.map(|f| f.1)) {
                     Some(url) => (url, None),
                     None => {
                         if s.stream.server.trim().is_empty() || s.stream.key.trim().is_empty() {
@@ -273,7 +292,7 @@ impl Output {
         };
         let ab = format!("{}k", if kind == Kind::Record { s.record.audio_bitrate } else { s.stream.audio_bitrate }.max(64));
         let webm = kind == Kind::Record && s.record.format == "webm";
-        args.extend(
+        let common: Vec<String> = 
             [
                 "-pix_fmt",
                 if webm { "yuv420p" } else { "nv12" },
@@ -293,8 +312,9 @@ impl Output {
                 "48000",
             ]
             .into_iter()
-            .map(String::from),
-        );
+            .map(String::from)
+            .collect();
+        args.extend(common.iter().cloned());
         match kind {
             Kind::Stream => args.extend(["-flvflags", "no_duration_filesize", "-f", "flv"].into_iter().map(String::from)),
             Kind::Record if file.as_ref().is_some_and(|f| f.extension().is_some_and(|e| e == "mp4")) => {
@@ -304,6 +324,13 @@ impl Output {
             Kind::Record => args.extend(["-f", "matroska"].into_iter().map(String::from)),
         }
         args.push(target);
+        // Multistream : les autres débits, encodés à partir des mêmes images et du même son.
+        for (kbps, url) in &extra {
+            args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
+            args.extend(video_args(&encoder, *kbps, fps, &s.stream.preset));
+            args.extend(common.iter().cloned());
+            args.extend(["-flvflags", "no_duration_filesize", "-f", "flv", url].into_iter().map(String::from));
+        }
 
         let mut child = command().args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("FFmpeg introuvable")?;
         crate::perf::boost_child(&child);
