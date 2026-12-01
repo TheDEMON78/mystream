@@ -367,7 +367,8 @@ fn ffmpeg() -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // pas de fenêtre de console
+        // Pas de fenêtre de console, priorité haute (la caméra et les vidéos restent fluides en jeu).
+        c.creation_flags(0x0800_0000 | 0x0000_8000);
     }
     c.arg("-hide_banner");
     c

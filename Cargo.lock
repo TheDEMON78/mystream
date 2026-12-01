@@ -2929,7 +2929,6 @@ dependencies = [
  "log",
  "nnnoiseless",
  "parking_lot 0.13.0",
- "pollster",
  "raw-window-handle",
  "resvg",
  "rfd",
