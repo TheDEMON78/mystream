@@ -154,7 +154,9 @@ pub const PRESETS: [(&str, &str); 6] = [
     ("medium", "medium : meilleure image, processeur très sollicité"),
 ];
 
-fn video_args(enc: &str, kbps: u32, fps: u32, preset: &str) -> Vec<String> {
+/// `kick` : réglages officiels de Kick (profil Main, sans images B, comme le réglage
+/// « Ultra Low Latency » qu'il recommande pour NVENC).
+fn video_args(enc: &str, kbps: u32, fps: u32, preset: &str, kick: bool) -> Vec<String> {
     let preset = if PRESETS.iter().any(|(p, _)| *p == preset) { preset } else { "veryfast" };
     let rate = format!("{kbps}k");
     // Tampon (VBV) égal au débit, comme OBS et la recommandation d'Amazon IVS (Kick) :
@@ -172,7 +174,24 @@ fn video_args(enc: &str, kbps: u32, fps: u32, preset: &str) -> Vec<String> {
         _ => vec!["-c:v", "libx264", "-preset", preset, "-tune", "zerolatency", "-profile:v", "high", "-sc_threshold", "0", "-keyint_min", &gop],
     };
     a.extend(["-b:v", &rate, "-maxrate", &rate, "-bufsize", &buf, "-g", &gop]);
-    a.into_iter().map(String::from).collect()
+    let mut a: Vec<String> = a.into_iter().map(String::from).collect();
+    if kick && enc != "libvpx-vp9" && enc != "h264_videotoolbox" {
+        for i in 0..a.len() {
+            if a[i] == "-profile:v" {
+                a[i + 1] = "main".into();
+            }
+            if a[i] == "-bf" {
+                a[i + 1] = "0".into();
+            }
+        }
+        if !a.iter().any(|x| x == "-profile:v") {
+            a.extend(["-profile:v".into(), "main".into()]);
+        }
+        if !a.iter().any(|x| x == "-bf") {
+            a.extend(["-bf".into(), "0".into()]);
+        }
+    }
+    a
 }
 
 impl Output {
@@ -247,9 +266,11 @@ impl Output {
                 let names: Vec<String> = g.iter().map(|d| d.label()).collect();
                 let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le multistream")?;
                 let port = listener.local_addr()?.port();
+                // Encodage réservé à Kick : ses réglages officiels.
+                let kick = g.iter().all(|d| d.platform == "kick");
                 hubs.push(crate::relay::Hub::start(listener, g, kbps + s.stream.audio_bitrate));
-                log::info!("Envoi à {kbps} kb/s vers : {}", names.join(", "));
-                targets.push((kbps, format!("tcp://127.0.0.1:{port}")));
+                log::info!("Envoi à {kbps} kb/s vers : {}{}", names.join(", "), if kick { " (réglages Kick : profil Main, sans images B)" } else { "" });
+                targets.push((kbps, format!("tcp://127.0.0.1:{port}"), kick));
             }
             relays = Some(Arc::new(crate::relay::Relays::new(hubs)));
             Some(targets)
@@ -280,13 +301,13 @@ impl Output {
         let audio_url = format!("tcp://127.0.0.1:{port}");
         args.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url].into_iter().map(String::from));
         args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
-        let mut extra: Vec<(u32, String)> = Vec::new();
+        let mut extra: Vec<(u32, String, bool)> = Vec::new();
         let (target, file) = match kind {
             Kind::Stream => {
                 let mut multi = multi_target.unwrap_or_default();
                 let first = (!multi.is_empty()).then(|| multi.remove(0));
                 extra = multi;
-                args.extend(video_args(&encoder, first.as_ref().map(|f| f.0).unwrap_or(s.stream.video_bitrate), fps, &s.stream.preset));
+                args.extend(video_args(&encoder, first.as_ref().map(|f| f.0).unwrap_or(s.stream.video_bitrate), fps, &s.stream.preset, first.as_ref().is_some_and(|f| f.2)));
                 match target.or(first.map(|f| f.1)) {
                     Some(url) => (url, None),
                     None => {
@@ -299,7 +320,7 @@ impl Output {
             }
             Kind::Record => {
                 let webm = s.record.format == "webm";
-                args.extend(video_args(if webm { "libvpx-vp9" } else { &encoder }, s.record.video_bitrate, fps, &s.record.preset));
+                args.extend(video_args(if webm { "libvpx-vp9" } else { &encoder }, s.record.video_bitrate, fps, &s.record.preset, false));
                 let ext = match s.record.format.as_str() {
                     "mp4" => "mp4",
                     "webm" => "webm",
@@ -345,9 +366,9 @@ impl Output {
         }
         args.push(target);
         // Multistream : les autres débits, encodés à partir des mêmes images et du même son.
-        for (kbps, url) in &extra {
+        for (kbps, url, kick) in &extra {
             args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
-            args.extend(video_args(&encoder, *kbps, fps, &s.stream.preset));
+            args.extend(video_args(&encoder, *kbps, fps, &s.stream.preset, *kick));
             args.extend(common.iter().cloned());
             args.extend(["-flvflags", "no_duration_filesize", "-f", "flv", url].into_iter().map(String::from));
         }
