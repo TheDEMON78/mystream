@@ -61,6 +61,8 @@ pub struct App {
     saving_layout: Option<String>,
     /// Position non calée de l'élément en cours de déplacement.
     drag_raw: Option<(f32, f32)>,
+    /// Retaille en cours par une poignée : (poignée 0..8, cadre de départ, taille de la source).
+    handle_drag: Option<(usize, Rect, Vec2)>,
     /// Confirmation d'arrêt du live demandée.
     confirm_stop: bool,
     /// Assistant de configuration ouvert.
@@ -121,6 +123,7 @@ impl App {
             leaving: 0,
             saving_layout: None,
             drag_raw: None,
+            handle_drag: None,
             confirm_stop: false,
             wizard: None,
             tray: None,
@@ -1708,6 +1711,7 @@ impl App {
 
     /// Aperçu interactif d'une scène (sélection, déplacement, molette pour la taille).
     fn canvas_view(&mut self, ui: &mut egui::Ui, tex: egui::TextureId, scene_id: u64, interactive: bool, size: Vec2) {
+        // Avec une poignée saisie, l'élément ne se déplace pas : on retaille.
         let (cw, ch) = (self.canvas.0 as f32, self.canvas.1 as f32);
         let (full, resp) = ui.allocate_exact_size(size, if interactive { Sense::click_and_drag() } else { Sense::hover() });
         let k = (full.width() / cw).min(full.height() / ch);
@@ -1727,9 +1731,43 @@ impl App {
             let (sx, sy) = it.scales()?;
             Some(Rect::from_min_size(pos2(it.x, it.y), vec2(w.saturating_sub(c[0] + c[2]) as f32 * sx, h.saturating_sub(c[1] + c[3]) as f32 * sy)))
         };
+        // Poignées de l'élément sélectionné (comme OBS) : coins = proportions gardées
+        // (Maj : libre), côtés = étirement dans un seul sens.
+        let to_screen = |r: Rect| Rect::from_min_max(rect.min + r.min.to_vec2() * k, rect.min + r.max.to_vec2() * k);
+        let selected_rect = self.selected.and_then(|sel| self.project.scene(scene_id)?.items.iter().find(|i| i.id == sel && i.visible).and_then(&item_rect).map(|r| (sel, r)));
+        let handle_at = |p: Pos2| -> Option<usize> {
+            let (_, r) = selected_rect?;
+            HANDLES.iter().position(|h| (handle_pos(to_screen(r), *h) - p).length() <= 7.0)
+        };
+        if let Some(p) = resp.hover_pos() {
+            let locked = self.selected.and_then(|sel| self.project.scene(scene_id)?.items.iter().find(|i| i.id == sel).map(|i| i.locked)).unwrap_or(true);
+            if !locked {
+                if let Some(h) = self.handle_drag.map(|d| d.0).or_else(|| handle_at(p)) {
+                    ui.ctx().set_cursor_icon(HANDLE_CURSORS[h]);
+                } else if selected_rect.is_some_and(|(_, r)| to_screen(r).contains(p)) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+                }
+            }
+        }
+        // Point où le bouton a été enfoncé (le glissement n'est reconnu qu'après quelques pixels).
+        let press = ui.input(|i| i.pointer.press_origin());
+        if resp.drag_started()
+            && let Some(p) = press.or(resp.interact_pointer_pos())
+            && let Some(h) = handle_at(p)
+            && let Some((sel, r)) = selected_rect
+            && let Some(item) = self.project.scene(scene_id).and_then(|s| s.items.iter().find(|i| i.id == sel))
+            && !item.locked
+            && let Some((sx, sy)) = item.scales()
+        {
+            self.handle_drag = Some((h, r, vec2(r.width() / sx, r.height() / sy)));
+        }
+        if !resp.dragged() {
+            self.handle_drag = None;
+        }
         // Clic : sélection de l'élément visible le plus en avant sous le pointeur.
         if (resp.clicked() || resp.drag_started())
-            && let Some(p) = resp.interact_pointer_pos()
+            && self.handle_drag.is_none()
+            && let Some(p) = press.or(resp.interact_pointer_pos())
         {
             let (x, y) = to_canvas(p);
             self.selected = self
@@ -1756,7 +1794,72 @@ impl App {
             && let Some(scene) = self.project.scene_mut(scene_id)
             && let Some(item) = scene.items.iter_mut().find(|i| i.id == sel)
         {
-            if resp.dragged() && drag != Vec2::ZERO && !item.locked {
+            if let Some((h, start, base)) = self.handle_drag
+                && let Some(p) = resp.interact_pointer_pos()
+                && !item.locked
+            {
+                let (px, py) = to_canvas(p);
+                let tol = 10.0 / k;
+                let mut xs = vec![0.0, cw / 2.0, cw];
+                let mut ys = vec![0.0, ch / 2.0, ch];
+                for o in &others {
+                    xs.extend([o.min.x, o.center().x, o.max.x]);
+                    ys.extend([o.min.y, o.center().y, o.max.y]);
+                }
+                // Bord déplacé calé sur l'écran ou les autres sources (Alt : libre).
+                let snap1 = |v: f32, targets: &[f32], vertical: bool, guides: &mut Vec<(bool, f32)>| -> f32 {
+                    if free {
+                        return v;
+                    }
+                    match targets.iter().map(|t| (t, (v - t).abs())).filter(|(_, d)| *d <= tol).min_by(|a, b| a.1.total_cmp(&b.1)) {
+                        Some((t, _)) => {
+                            guides.push((vertical, *t));
+                            *t
+                        }
+                        None => v,
+                    }
+                };
+                let (left, right, top, bottom) = HANDLE_EDGES[h];
+                let (mut x0, mut x1, mut y0, mut y1) = (start.min.x, start.max.x, start.min.y, start.max.y);
+                if left {
+                    x0 = snap1(px, &xs, true, &mut guides).min(x1 - 8.0);
+                }
+                if right {
+                    x1 = snap1(px, &xs, true, &mut guides).max(x0 + 8.0);
+                }
+                if top {
+                    y0 = snap1(py, &ys, false, &mut guides).min(y1 - 8.0);
+                }
+                if bottom {
+                    y1 = snap1(py, &ys, false, &mut guides).max(y0 + 8.0);
+                }
+                // Coin : proportions gardées (Maj : libre), du côté du coin opposé fixe.
+                let corner = (left || right) && (top || bottom);
+                if corner && !ui.input(|i| i.modifiers.shift) {
+                    let ratio = start.width() / start.height().max(1.0);
+                    let (w, hgt) = (x1 - x0, y1 - y0);
+                    let (w, hgt) = if w / start.width() >= hgt / start.height() { (w, w / ratio) } else { (hgt * ratio, hgt) };
+                    if left {
+                        x0 = x1 - w;
+                    } else {
+                        x1 = x0 + w;
+                    }
+                    if top {
+                        y0 = y1 - hgt;
+                    } else {
+                        y1 = y0 + hgt;
+                    }
+                }
+                let (sx, sy) = ((x1 - x0) / base.x.max(1.0), (y1 - y0) / base.y.max(1.0));
+                item.x = x0;
+                item.y = y0;
+                item.scale = Some(sx);
+                item.scale_y = ((sy - sx).abs() > 0.0005).then_some(sy);
+                moved = true;
+                let label = format!("{:.0} × {:.0}", x1 - x0, y1 - y0);
+                let at = to_screen(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)));
+                painter.text(at.center_bottom() + vec2(0.0, 6.0), egui::Align2::CENTER_TOP, label, egui::FontId::proportional(13.0), Color32::WHITE);
+            } else if resp.dragged() && drag != Vec2::ZERO && !item.locked {
                 // Position « libre » suivie à part : le calage ne bloque pas le déplacement.
                 let raw = self.drag_raw.get_or_insert((item.x, item.y));
                 raw.0 += drag.x;
@@ -1808,9 +1911,36 @@ impl App {
                 item.scale_y = item.scale_y.map(|y| y * k);
                 moved = true;
             }
+            // Flèches : 1 pixel (Maj : 10), comme OBS ; seulement si aucun champ n'a le focus.
+            let typing = ui.ctx().memory(|m| m.focused().is_some());
+            if !item.locked && !typing && resp.hovered() {
+                let step = if ui.input(|i| i.modifiers.shift) { 10.0 } else { 1.0 };
+                let (mut dx, mut dy) = (0.0, 0.0);
+                ui.input(|i| {
+                    for (key, d) in [(egui::Key::ArrowLeft, (-step, 0.0)), (egui::Key::ArrowRight, (step, 0.0)), (egui::Key::ArrowUp, (0.0, -step)), (egui::Key::ArrowDown, (0.0, step))] {
+                        if i.key_pressed(key) {
+                            dx += d.0;
+                            dy += d.1;
+                        }
+                    }
+                });
+                if dx != 0.0 || dy != 0.0 {
+                    item.x += dx;
+                    item.y += dy;
+                    moved = true;
+                }
+            }
             if let Some(r) = item_rect(item) {
                 let screen = Rect::from_min_max(rect.min + r.min.to_vec2() * k, rect.min + r.max.to_vec2() * k);
                 painter.rect_stroke(screen, 0.0, Stroke::new(2.0, LIVE), StrokeKind::Outside);
+                if !item.locked {
+                    for h in HANDLES {
+                        let c = handle_pos(screen, h);
+                        let sq = Rect::from_center_size(c, vec2(9.0, 9.0));
+                        painter.rect_filled(sq, 1.0, Color32::WHITE);
+                        painter.rect_stroke(sq, 1.0, Stroke::new(1.5, LIVE), StrokeKind::Inside);
+                    }
+                }
             }
             // Lignes de repère du calage.
             let guide = Stroke::new(1.0, Color32::from_rgb(0xff, 0x4d, 0xd2));
@@ -2076,6 +2206,35 @@ fn version_label() -> String {
 }
 
 /// Ouvre un dossier ou une adresse avec l'application par défaut.
+/// Poignées de retaille : position relative (0 = gauche/haut, 0,5 = milieu, 1 = droite/bas),
+/// dans l'ordre haut-gauche, haut, haut-droite, droite, bas-droite, bas, bas-gauche, gauche.
+const HANDLES: [(f32, f32); 8] = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 1.0), (0.5, 1.0), (0.0, 1.0), (0.0, 0.5)];
+/// Bords déplacés par chaque poignée : (gauche, droite, haut, bas).
+const HANDLE_EDGES: [(bool, bool, bool, bool); 8] = [
+    (true, false, true, false),
+    (false, false, true, false),
+    (false, true, true, false),
+    (false, true, false, false),
+    (false, true, false, true),
+    (false, false, false, true),
+    (true, false, false, true),
+    (true, false, false, false),
+];
+const HANDLE_CURSORS: [egui::CursorIcon; 8] = [
+    egui::CursorIcon::ResizeNwSe,
+    egui::CursorIcon::ResizeVertical,
+    egui::CursorIcon::ResizeNeSw,
+    egui::CursorIcon::ResizeHorizontal,
+    egui::CursorIcon::ResizeNwSe,
+    egui::CursorIcon::ResizeVertical,
+    egui::CursorIcon::ResizeNeSw,
+    egui::CursorIcon::ResizeHorizontal,
+];
+
+fn handle_pos(r: Rect, h: (f32, f32)) -> Pos2 {
+    pos2(r.min.x + r.width() * h.0, r.min.y + r.height() * h.1)
+}
+
 /// « 42 % (12,3 / 29,1 Mo) », ou les mégaoctets reçus si la taille est inconnue.
 fn progress_text(done: u64, total: Option<u64>) -> String {
     let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0).replace('.', ",");
