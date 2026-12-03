@@ -32,10 +32,18 @@ fn kind_of(src: &Value, project: &Project) -> Option<SourceKind> {
     Some(match id {
         "monitor_capture" => SourceKind::Display { monitor: s["monitor"].as_u64().unwrap_or(0) as usize, audio: false },
         // « Titre:Classe:programme.exe »
-        "window_capture" => SourceKind::Window {
-            title: s["window"].as_str().unwrap_or("").split(':').next().unwrap_or("").replace("#3A", ":"),
-            audio: s["capture_audio"].as_bool().unwrap_or(false),
-        },
+        "window_capture" => {
+            let parts: Vec<String> = s["window"].as_str().unwrap_or("").split(':').map(|p| p.replace("#3A", ":").replace("#22", "#")).collect();
+            let part = |i: usize| parts.get(i).cloned().unwrap_or_default();
+            SourceKind::Window {
+                title: part(0),
+                class: part(1),
+                exe: part(2),
+                audio: s["capture_audio"].as_bool().unwrap_or(false),
+                client_area: s["client_area"].as_bool().unwrap_or(true),
+                cursor: s["cursor"].as_bool().unwrap_or(true),
+            }
+        }
         "game_capture" => SourceKind::Game { audio: s["capture_audio"].as_bool().unwrap_or(true), method: "window".into() },
         "image_source" => SourceKind::Image { path: s["file"].as_str()?.to_string() },
         "color_source" | "color_source_v2" | "color_source_v3" => SourceKind::Color {

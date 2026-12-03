@@ -414,8 +414,19 @@ pub enum SourceKind {
     /// Fenêtre d'une application, retrouvée par son titre ; son son peut être capturé.
     Window {
         title: String,
+        /// Classe de fenêtre et programme (comme OBS : « titre:classe:exe ») pour retrouver
+        /// la fenêtre même quand son titre change.
+        #[serde(default)]
+        class: String,
+        #[serde(default)]
+        exe: String,
         #[serde(default)]
         audio: bool,
+        /// Intérieur de la fenêtre seulement (sans bordure ni barre de titre), comme OBS.
+        #[serde(default = "yes")]
+        client_area: bool,
+        #[serde(default = "yes")]
+        cursor: bool,
     },
     /// Capture de jeu automatique : le jeu en plein écran (ou fenêtré sans bordure), avec son son.
     Game {

@@ -1326,11 +1326,11 @@ impl App {
         if cfg!(windows) {
             ui.menu_button("🗗 Capture de fenêtre", |ui| {
                 egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                    for title in capture::windows() {
-                        if ui.button(&title).clicked() {
+                    for w in capture::windows() {
+                        if ui.button(w.label()).clicked() {
                             ui.close();
-                            let name: String = title.chars().take(40).collect();
-                            self.add(&name, SourceKind::Window { title: title.clone(), audio: true });
+                            let name: String = w.title.chars().take(40).collect();
+                            self.add(&name, SourceKind::Window { title: w.title, class: w.class, exe: w.exe, audio: true, client_area: true, cursor: true });
                         }
                     }
                 });
@@ -1548,8 +1548,13 @@ impl App {
                 });
                 ui.label(format!("{fps:.0} images/s reçues"));
             }
-            SourceKind::Window { audio, .. } => {
+            SourceKind::Window { audio, client_area, cursor, exe, .. } => {
+                if !exe.is_empty() {
+                    ui.label(RichText::new(format!("Programme : {exe} (retrouvé même si le titre de la fenêtre change)")).small().color(theme::MUTED));
+                }
                 changed |= ui.checkbox(audio, "Capturer le son de la fenêtre").changed();
+                changed |= ui.checkbox(client_area, "Intérieur de la fenêtre seulement (sans bordure ni barre de titre)").changed();
+                changed |= ui.checkbox(cursor, "Capturer le curseur").changed();
                 ui.label(format!("{fps:.0} images/s capturées"));
             }
             SourceKind::Game { audio, method } => {

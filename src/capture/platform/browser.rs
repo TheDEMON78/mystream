@@ -211,7 +211,7 @@ fn run(url: &str, width: u32, height: u32, css: &str, fps: u32, slot: &Slot, sta
             std::thread::spawn(move || {
                 while !status.stopped() {
                     let window = Window::from_raw_hwnd(raw as *mut std::ffi::c_void);
-                    if let Err(e) = capture_window(window, fps, &slot, &status, true, || true) {
+                    if let Err(e) = capture_window(window, fps, &slot, &status, true, super::WindowOptions { client_area: false, cursor: false }, || true) {
                         *status.error.lock() = Some(format!("Capture de la page impossible : {e}"));
                     }
                     std::thread::sleep(Duration::from_millis(500));

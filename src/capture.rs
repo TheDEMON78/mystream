@@ -144,7 +144,15 @@ impl Runtime {
                     platform::pc_audio(status.clone(), t);
                 }
             }
-            SourceKind::Window { title, .. } => platform::start_window(title.clone(), fps, slot.clone(), status.clone(), track),
+            SourceKind::Window { title, class, exe, client_area, cursor, .. } => platform::start_window(
+                WindowTarget { title: title.clone(), class: class.clone(), exe: exe.clone() },
+                *client_area,
+                *cursor,
+                fps,
+                slot.clone(),
+                status.clone(),
+                track,
+            ),
             SourceKind::Game { method, .. } => platform::start_game(fps, method == "screen", slot.clone(), status.clone(), track),
             SourceKind::Chat(style) => crate::overlay::start(chat.clone(), style.clone(), slot.clone(), status.clone()),
             SourceKind::Browser { url, width, height, css, audio } => platform::start_browser(
@@ -571,6 +579,50 @@ pub struct MonitorInfo {
     pub name: String,
 }
 
+/// Fenêtre à capturer, retrouvée comme le fait OBS (« titre:classe:exe ») : même si
+/// son titre change, la fenêtre du même programme (ou de la même classe) est retrouvée.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowTarget {
+    pub title: String,
+    pub class: String,
+    pub exe: String,
+}
+
+impl WindowTarget {
+    /// Libellé du choix : « [programme.exe] Titre ».
+    pub fn label(&self) -> String {
+        if self.exe.is_empty() { self.title.clone() } else { format!("[{}] {}", self.exe, self.title) }
+    }
+
+    /// Note d'une fenêtre candidate (plus petit = meilleur ; None = ne correspond pas).
+    /// Même programme d'abord (titre le plus proche), puis même classe, puis même titre.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn rating(&self, title: &str, class: &str, exe: &str) -> Option<u32> {
+        let title_gap = || -> u32 {
+            if title == self.title {
+                0
+            } else if title.contains(self.title.as_str()) || self.title.contains(title) {
+                1 + title.len().abs_diff(self.title.len()) as u32
+            } else {
+                100 + title.len().abs_diff(self.title.len()) as u32
+            }
+        };
+        // Ancienne source (titre seul) : titre exact ou contenu.
+        if self.exe.is_empty() && self.class.is_empty() {
+            return (title == self.title || title.contains(self.title.as_str())).then(title_gap);
+        }
+        // Classes génériques (navigateurs, SDL) : elles ne désignent pas un programme.
+        let generic = self.class.contains("Chrome") || self.class.contains("SDL_app") || self.class.contains("Mozilla");
+        if !self.exe.is_empty() && exe.eq_ignore_ascii_case(&self.exe) {
+            return Some(title_gap());
+        }
+        if !generic && !self.class.is_empty() && class == self.class {
+            return Some(0x1000 + title_gap());
+        }
+        (title == self.title).then_some(0x2000)
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -590,12 +642,79 @@ mod platform {
     };
     use windows_capture::window::Window;
 
-    type Flags = (Slot, Arc<Status>);
+    /// Image, état, et fenêtre dont on ne garde que l'intérieur (zone client).
+    type Flags = (Slot, Arc<Status>, Option<isize>);
 
     struct Handler {
         slot: Slot,
         status: Arc<Status>,
-        scratch: Vec<u8>,
+        client_of: Option<isize>,
+        /// Texture de transfert (carte graphique -> mémoire), gardée d'une image à l'autre.
+        staging: Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32, u32)>,
+    }
+
+    /// Intérieur de la fenêtre (sans bordure ni barre de titre) dans l'image capturée :
+    /// (x, y, largeur, hauteur). L'image de Windows couvre le cadre visible de la fenêtre.
+    fn client_box(hwnd: isize, fw: u32, fh: u32) -> Option<(u32, u32, u32, u32)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        let mut frame = RECT::default();
+        unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as *mut core::ffi::c_void, std::mem::size_of::<RECT>() as u32) }.ok()?;
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+        let mut origin = POINT { x: 0, y: 0 };
+        if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+            return None;
+        }
+        let x = (origin.x - frame.left).clamp(0, fw as i32) as u32;
+        let y = (origin.y - frame.top).clamp(0, fh as i32) as u32;
+        let w = (client.right.max(0) as u32).min(fw - x);
+        let h = (client.bottom.max(0) as u32).min(fh - y);
+        (w >= 16 && h >= 16).then_some((x, y, w, h))
+    }
+
+    impl Handler {
+        /// Copie la zone voulue de l'image (sur la carte graphique), puis la lit en une seule copie.
+        fn read(&mut self, frame: &mut WcFrame, area: (u32, u32, u32, u32)) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+            use windows::Win32::Graphics::Direct3D11::*;
+            let (x, y, w, h) = area;
+            if !matches!(&self.staging, Some((_, sw, sh)) if *sw == w && *sh == h) {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: frame.desc().Format,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                unsafe { frame.device().CreateTexture2D(&desc, None, Some(&mut tex))? };
+                self.staging = tex.map(|t| (t, w, h));
+            }
+            let Some((tex, _, _)) = &self.staging else { return Err("texture de transfert indisponible".into()) };
+            let ctx = frame.device_context();
+            let region = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                ctx.CopySubresourceRegion(tex, 0, 0, 0, 0, frame.as_raw_texture(), 0, Some(&region));
+                ctx.Map(tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            }
+            let row = (w * 4) as usize;
+            let mut data = Vec::with_capacity(row * h as usize);
+            for r in 0..h as usize {
+                let src = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(r * mapped.RowPitch as usize), row) };
+                data.extend_from_slice(src);
+            }
+            unsafe { ctx.Unmap(tex, 0) };
+            Ok(data)
+        }
     }
 
     impl GraphicsCaptureApiHandler for Handler {
@@ -603,7 +722,7 @@ mod platform {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, scratch: Vec::new() })
+            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, client_of: ctx.flags.2, staging: None })
         }
 
         fn on_frame_arrived(&mut self, frame: &mut WcFrame, control: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -614,9 +733,10 @@ mod platform {
             if self.status.paused.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let buffer = frame.buffer()?;
-            let (width, height) = (buffer.width(), buffer.height());
-            let mut data = buffer.as_nopadding_buffer(&mut self.scratch).to_vec();
+            let (fw, fh) = (frame.width(), frame.height());
+            let area = self.client_of.and_then(|h| client_box(h, fw, fh)).unwrap_or((0, 0, fw, fh));
+            let mut data = self.read(frame, area)?;
+            let (width, height) = (area.2, area.3);
             if self.status.premultiplied.load(Ordering::Relaxed) {
                 for p in data.chunks_exact_mut(4) {
                     let a = p[3] as u32;
@@ -637,7 +757,7 @@ mod platform {
         }
     }
 
-    fn settings<T: TryInto<GraphicsCaptureItemType>>(item: T, cursor: bool, fps: u32, slot: Slot, status: Arc<Status>) -> Settings<Flags, T> {
+    fn settings<T: TryInto<GraphicsCaptureItemType>>(item: T, cursor: bool, fps: u32, slot: Slot, status: Arc<Status>, client_of: Option<isize>) -> Settings<Flags, T> {
         Settings::new(
             item,
             if cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor },
@@ -648,7 +768,7 @@ mod platform {
             MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / fps.max(1) as f64)),
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
-            (slot, status),
+            (slot, status, client_of),
         )
     }
 
@@ -658,18 +778,24 @@ mod platform {
                 Ok(m) => m,
                 Err(e) => return status.fail(format!("Écran introuvable : {e}")),
             };
-            if let Err(e) = Handler::start(settings(monitor, true, fps, slot, status.clone())) {
+            if let Err(e) = Handler::start(settings(monitor, true, fps, slot, status.clone(), None)) {
                 status.fail(format!("Capture d'écran impossible : {e}"));
             }
         });
     }
 
     /// Capture d'une fenêtre jusqu'à ce qu'elle disparaisse ou que `alive` devienne faux.
-    fn capture_window(window: Window, fps: u32, slot: &Slot, status: &Arc<Status>, premultiplied: bool, alive: impl Fn() -> bool) -> Result<(), String> {
+    pub(super) struct WindowOptions {
+        pub client_area: bool,
+        pub cursor: bool,
+    }
+
+    fn capture_window(window: Window, fps: u32, slot: &Slot, status: &Arc<Status>, premultiplied: bool, opts: WindowOptions, alive: impl Fn() -> bool) -> Result<(), String> {
         let sub = Arc::new(Status::default());
         sub.premultiplied.store(premultiplied, Ordering::Relaxed);
         let hwnd = HWND(window.as_raw_hwnd());
-        let control = Handler::start_free_threaded(settings(window, false, fps, slot.clone(), sub.clone())).map_err(|e| e.to_string())?;
+        let client = opts.client_area.then_some(hwnd.0 as isize);
+        let control = Handler::start_free_threaded(settings(window, opts.cursor, fps, slot.clone(), sub.clone(), client)).map_err(|e| e.to_string())?;
         while !status.stopped() && alive() && unsafe { IsWindow(Some(hwnd)) }.as_bool() && !control.is_finished() {
             *status.fps.lock() = *sub.fps.lock();
             std::thread::sleep(Duration::from_millis(250));
@@ -679,24 +805,51 @@ mod platform {
         Ok(())
     }
 
-    pub fn start_window(title: String, fps: u32, slot: Slot, status: Arc<Status>, track: Option<Arc<Track>>) {
+    fn class_of(hwnd: HWND) -> String {
+        let mut class = [0u16; 256];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        String::from_utf16_lossy(&class[..n])
+    }
+
+    /// Fenêtres capturables, avec leur classe et leur programme.
+    fn candidates() -> Vec<(Window, WindowTarget)> {
+        let me = std::process::id();
+        Window::enumerate()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.is_valid() && w.process_id().map(|p| p != me).unwrap_or(true))
+            .filter_map(|w| {
+                let title = w.title().ok().filter(|t| !t.trim().is_empty())?;
+                let class = class_of(HWND(w.as_raw_hwnd()));
+                let exe = w.process_name().unwrap_or_default();
+                Some((w, WindowTarget { title, class, exe }))
+            })
+            .collect()
+    }
+
+    /// Meilleure fenêtre pour la cible (même programme et titre le plus proche, comme OBS).
+    fn find_window(target: &WindowTarget) -> Option<Window> {
+        candidates().into_iter().filter_map(|(w, t)| target.rating(&t.title, &t.class, &t.exe).map(|r| (r, w))).min_by_key(|(r, _)| *r).map(|(_, w)| w)
+    }
+
+    pub fn start_window(target: WindowTarget, client_area: bool, cursor: bool, fps: u32, slot: Slot, status: Arc<Status>, track: Option<Arc<Track>>) {
         std::thread::spawn(move || {
-            // Comme OBS : la fenêtre (jeu pas encore lancé) est recherchée toutes les 2 s.
+            // Comme OBS : la fenêtre (jeu pas encore lancé, titre changé) est recherchée chaque seconde.
             while !status.stopped() {
-                match Window::from_contains_name(&title) {
-                    Ok(window) => {
+                match find_window(&target) {
+                    Some(window) => {
                         *status.error.lock() = None;
                         let audio = track.as_ref().and_then(|t| window.process_id().ok().map(|pid| process_audio(pid, status.clone(), t.clone())));
-                        if let Err(e) = capture_window(window, fps, &slot, &status, false, || true) {
-                            status.fail(format!("Capture de « {title} » impossible : {e}"));
+                        if let Err(e) = capture_window(window, fps, &slot, &status, false, WindowOptions { client_area, cursor }, || true) {
+                            status.fail(format!("Capture de « {} » impossible : {e}", target.label()));
                         }
                         if let Some(a) = audio {
                             a.store(true, Ordering::Relaxed);
                         }
                     }
-                    Err(_) => *status.error.lock() = Some(format!("Fenêtre « {title} » introuvable : nouvelle recherche toutes les 2 s")),
+                    None => *status.error.lock() = Some(format!("Fenêtre « {} » introuvable : nouvelle recherche chaque seconde", target.label())),
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(1));
             }
         });
     }
@@ -740,7 +893,7 @@ mod platform {
         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let monitor = Monitor::from_raw_hmonitor(mon.0);
         let sub = Arc::new(Status::default());
-        let control = Handler::start_free_threaded(settings(monitor, false, fps, slot.clone(), sub.clone())).map_err(|e| e.to_string())?;
+        let control = Handler::start_free_threaded(settings(monitor, false, fps, slot.clone(), sub.clone(), None)).map_err(|e| e.to_string())?;
         while !status.stopped() && unsafe { IsWindow(Some(hwnd)) }.as_bool() && !control.is_finished() {
             let front = fullscreen_foreground();
             // Une autre application passe en plein écran : on la capture à la place.
@@ -773,7 +926,7 @@ mod platform {
                 let audio = track.as_ref().map(|t| process_audio(pid, status.clone(), t.clone()));
                 // Une autre application passe en plein écran : on la capture à la place.
                 let other = move || !matches!(fullscreen_foreground(), Some((h, _)) if h != hwnd);
-                let r = if screen { capture_game_screen(hwnd, fps, &slot, &status) } else { capture_window(window, fps, &slot, &status, false, other) };
+                let r = if screen { capture_game_screen(hwnd, fps, &slot, &status) } else { capture_window(window, fps, &slot, &status, false, WindowOptions { client_area: true, cursor: false }, other) };
                 if let Err(e) = r {
                     status.fail(format!("Capture du jeu impossible : {e}"));
                     std::thread::sleep(Duration::from_secs(2));
@@ -917,9 +1070,9 @@ mod platform {
             .collect()
     }
 
-    pub fn windows() -> Vec<String> {
-        let mut list: Vec<String> = Window::enumerate().unwrap_or_default().iter().filter_map(|w| w.title().ok()).filter(|t| !t.trim().is_empty()).collect();
-        list.sort();
+    pub fn windows() -> Vec<WindowTarget> {
+        let mut list: Vec<WindowTarget> = candidates().into_iter().map(|(_, t)| t).collect();
+        list.sort_by(|a, b| a.exe.to_lowercase().cmp(&b.exe.to_lowercase()).then(a.title.cmp(&b.title)));
         list.dedup();
         list
     }
@@ -959,7 +1112,8 @@ mod platform {
         });
     }
 
-    pub fn start_window(title: String, _fps: u32, _slot: Slot, status: Arc<Status>, _track: Option<Arc<Track>>) {
+    pub fn start_window(target: super::WindowTarget, _client_area: bool, _cursor: bool, _fps: u32, _slot: Slot, status: Arc<Status>, _track: Option<Arc<Track>>) {
+        let title = target.title;
         status.fail(format!("Capture de fenêtre (« {title} ») disponible sous Windows uniquement"));
     }
 
@@ -1000,9 +1154,31 @@ mod platform {
             .collect()
     }
 
-    pub fn windows() -> Vec<String> {
+    pub fn windows() -> Vec<super::WindowTarget> {
         Vec::new()
     }
 }
 
 pub use platform::{monitors, programs, system_audio, web_page, windows};
+
+#[cfg(test)]
+mod essai_fenetres {
+    use super::WindowTarget;
+
+    #[test]
+    fn retrouve_la_fenetre_comme_obs() {
+        let t = WindowTarget { title: "Rocket League (64-bit, DX11, Cooked)".into(), class: "LaunchUnrealUWindowsClient".into(), exe: "RocketLeague.exe".into() };
+        // Titre changé : même programme, retrouvé.
+        assert!(t.rating("Rocket League", "LaunchUnrealUWindowsClient", "RocketLeague.exe").is_some());
+        // Titre exact et même programme : le meilleur.
+        assert_eq!(t.rating("Rocket League (64-bit, DX11, Cooked)", "LaunchUnrealUWindowsClient", "RocketLeague.exe"), Some(0));
+        // Autre programme, autre classe, autre titre : non.
+        assert!(t.rating("Discord", "Chrome_WidgetWin_1", "Discord.exe").is_none());
+        // Navigateur : la classe générique ne suffit pas.
+        let c = WindowTarget { title: "YouTube - Google Chrome".into(), class: "Chrome_WidgetWin_1".into(), exe: "chrome.exe".into() };
+        assert!(c.rating("Discord", "Chrome_WidgetWin_1", "Discord.exe").is_none());
+        // Ancienne source (titre seul) : titre contenu.
+        let old = WindowTarget { title: "Notepad".into(), ..Default::default() };
+        assert!(old.rating("Sans titre - Notepad", "Notepad", "notepad.exe").is_some());
+    }
+}
