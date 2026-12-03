@@ -649,8 +649,8 @@ mod platform {
         slot: Slot,
         status: Arc<Status>,
         client_of: Option<isize>,
-        /// Texture de transfert (carte graphique -> mémoire), gardée d'une image à l'autre.
-        staging: Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32, u32)>,
+        /// Intérieur de la fenêtre, recalculé deux fois par seconde (appel au gestionnaire de fenêtres).
+        area: Option<(Instant, (u32, u32, u32, u32))>,
     }
 
     /// Intérieur de la fenêtre (sans bordure ni barre de titre) dans l'image capturée :
@@ -677,43 +677,21 @@ mod platform {
     }
 
     impl Handler {
-        /// Copie la zone voulue de l'image (sur la carte graphique), puis la lit en une seule copie.
+        /// Lit l'image (recadrée sur la carte graphique si besoin) comme la version 0.1.36,
+        /// mais en une seule copie en mémoire au lieu de deux.
         fn read(&mut self, frame: &mut WcFrame, area: (u32, u32, u32, u32)) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-            use windows::Win32::Graphics::Direct3D11::*;
             let (x, y, w, h) = area;
-            if !matches!(&self.staging, Some((_, sw, sh)) if *sw == w && *sh == h) {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: frame.desc().Format,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                unsafe { frame.device().CreateTexture2D(&desc, None, Some(&mut tex))? };
-                self.staging = tex.map(|t| (t, w, h));
+            let full = x == 0 && y == 0 && w == frame.width() && h == frame.height();
+            let buffer = if full { frame.buffer()? } else { frame.buffer_crop(x, y, x + w, y + h)? };
+            if buffer.has_padding() {
+                let mut data = Vec::new();
+                let n = buffer.as_nopadding_buffer(&mut data).len();
+                data.truncate(n);
+                Ok(data)
+            } else {
+                let mut data = Vec::new();
+                Ok(buffer.as_nopadding_buffer(&mut data).to_vec())
             }
-            let Some((tex, _, _)) = &self.staging else { return Err("texture de transfert indisponible".into()) };
-            let ctx = frame.device_context();
-            let region = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                ctx.CopySubresourceRegion(tex, 0, 0, 0, 0, frame.as_raw_texture(), 0, Some(&region));
-                ctx.Map(tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            }
-            let row = (w * 4) as usize;
-            let mut data = Vec::with_capacity(row * h as usize);
-            for r in 0..h as usize {
-                let src = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(r * mapped.RowPitch as usize), row) };
-                data.extend_from_slice(src);
-            }
-            unsafe { ctx.Unmap(tex, 0) };
-            Ok(data)
         }
     }
 
@@ -722,7 +700,7 @@ mod platform {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, client_of: ctx.flags.2, staging: None })
+            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, client_of: ctx.flags.2, area: None })
         }
 
         fn on_frame_arrived(&mut self, frame: &mut WcFrame, control: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -734,7 +712,17 @@ mod platform {
                 return Ok(());
             }
             let (fw, fh) = (frame.width(), frame.height());
-            let area = self.client_of.and_then(|h| client_box(h, fw, fh)).unwrap_or((0, 0, fw, fh));
+            let area = match self.client_of {
+                None => (0, 0, fw, fh),
+                Some(h) => {
+                    let fresh = self.area.filter(|(t, a)| t.elapsed() < Duration::from_millis(500) && a.0 + a.2 <= fw && a.1 + a.3 <= fh);
+                    let a = fresh.map(|(_, a)| a).unwrap_or_else(|| client_box(h, fw, fh).unwrap_or((0, 0, fw, fh)));
+                    if fresh.is_none() {
+                        self.area = Some((Instant::now(), a));
+                    }
+                    a
+                }
+            };
             let mut data = self.read(frame, area)?;
             let (width, height) = (area.2, area.3);
             if self.status.premultiplied.load(Ordering::Relaxed) {
