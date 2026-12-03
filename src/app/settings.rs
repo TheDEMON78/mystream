@@ -372,12 +372,12 @@ impl App {
         grid(ui, "apercu", |ui| {
             ui.label("Images par seconde de l'aperçu");
             let label = |f: u32| match f {
-                60 => "60 (le plus fluide)".to_string(),
-                30 => "30 (recommandé)".to_string(),
+                0 => "Comme le live (le plus fluide)".to_string(),
+                30 => "30 (plus léger)".to_string(),
                 f => format!("{f} (le plus léger)"),
             };
             egui::ComboBox::from_id_salt("apercu-ips").selected_text(label(self.draft.preview_fps)).show_ui(ui, |ui| {
-                for f in [60, 30, 15] {
+                for f in [0, 30, 15] {
                     ui.selectable_value(&mut self.draft.preview_fps, f, label(f));
                 }
             });
