@@ -64,6 +64,8 @@ pub fn apply(ctx: &egui::Context) {
     style.spacing.button_padding = vec2(10.0, 5.0);
     style.spacing.interact_size = vec2(32.0, 26.0);
     style.spacing.combo_height = 300.0;
+    // Marge intérieure des fenêtres : le contenu ne colle plus à la barre de titre.
+    style.spacing.window_margin = egui::Margin::same(12);
 
     let v = &mut style.visuals;
     *v = egui::Visuals::dark();

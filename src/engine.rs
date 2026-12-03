@@ -41,7 +41,8 @@ pub struct Shared {
     /// n'est plus redessinée à chaque image, ce qui allège la carte graphique en jeu.
     pub preview_paused: std::sync::atomic::AtomicBool,
     /// Aperçu allégé pendant un live : interface redessinée à 30 i/s au plus (le flux garde sa cadence).
-    pub preview_light: std::sync::atomic::AtomicBool,
+    /// Intervalle minimal entre deux affichages de l'aperçu (ms) ; 0 = à chaque image.
+    pub preview_interval_ms: std::sync::atomic::AtomicU32,
 }
 
 /// Transition : la scène précédente (figée au moment du changement) laisse place à la nouvelle.
@@ -237,8 +238,8 @@ impl Engine {
                     }
                     if shared.preview_paused.load(Ordering::Relaxed) {
                         ctx.request_repaint_after(Duration::from_millis(250));
-                    } else if shared.preview_light.load(Ordering::Relaxed) {
-                        ctx.request_repaint_after(Duration::from_millis(33));
+                    } else if let ms @ 1.. = shared.preview_interval_ms.load(Ordering::Relaxed) {
+                        ctx.request_repaint_after(Duration::from_millis(ms as u64));
                     } else {
                         ctx.request_repaint();
                     }

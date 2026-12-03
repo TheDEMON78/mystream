@@ -281,8 +281,9 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// Pendant un live, ne plus redessiner l'aperçu quand MyStream n'est pas au premier plan.
     pub auto_hide_preview: bool,
-    /// Pendant un live, aperçu à 30 i/s : moins de processeur, le flux garde sa cadence.
-    pub light_preview: bool,
+    /// Images par seconde de l'aperçu (le live garde sa cadence) : 60, 30 ou 15.
+    #[serde(default = "thirty")]
+    pub preview_fps: u32,
     /// Priorité de MyStream et de ses FFmpeg : « normal », « above » ou « high ».
     pub priority: String,
     /// Priorité haute sur la carte graphique (seulement en administrateur).
@@ -395,7 +396,7 @@ impl Default for Settings {
             confirm_stop_stream: true,
             minimize_to_tray: false,
             auto_hide_preview: true,
-            light_preview: true,
+            preview_fps: 30,
             priority: "above".into(),
             gpu_priority: false,
             ui: UiSettings::default(),
@@ -556,6 +557,10 @@ pub const CHAT_FONTS: [(&str, &str, &str); 12] = [
 /// CSS ajouté aux pages, comme celui d'OBS : fond transparent, sans barres de défilement.
 pub fn browser_css() -> String {
     "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }".into()
+}
+
+fn thirty() -> u32 {
+    30
 }
 
 fn yes() -> bool {

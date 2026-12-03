@@ -116,6 +116,11 @@ fn grid(ui: &mut egui::Ui, id: &str, content: impl FnOnce(&mut egui::Ui)) {
     egui::Grid::new(id).num_columns(2).spacing(vec2(14.0, 8.0)).min_col_width(170.0).show(ui, content);
 }
 
+/// L'encodage se fait par le processeur (x264) : choisi, ou automatique sans carte compatible.
+fn x264(encoder: &str) -> bool {
+    encoder == "libx264" || (encoder == "auto" && output::encoders().first().is_some_and(|e| e == "libx264"))
+}
+
 /// Préréglage x264 (utilisé quand l'encodeur est le processeur).
 fn preset_combo(ui: &mut egui::Ui, id: &str, preset: &mut String) {
     let label = |p: &str| output::PRESETS.iter().find(|(k, _)| *k == p).map(|(_, l)| *l).unwrap_or("veryfast : recommandé");
@@ -177,7 +182,7 @@ impl App {
                 d.confirm_stop_stream = def.confirm_stop_stream;
                 d.minimize_to_tray = def.minimize_to_tray;
                 d.auto_hide_preview = def.auto_hide_preview;
-                d.light_preview = def.light_preview;
+                d.preview_fps = def.preview_fps;
                 d.priority = def.priority;
                 d.gpu_priority = def.gpu_priority;
             }
@@ -261,6 +266,9 @@ impl App {
                         ui.add_space(4.0);
                         egui::ScrollArea::vertical().id_salt(("parametres", self.settings_tab as u8)).auto_shrink(false).max_height(body_h - 30.0).show(ui, |ui| {
                             ui.set_max_width(content_w - 12.0);
+                            // Espacement normal entre éléments côte à côte (la colonne des onglets
+                            // le met à zéro, ce qui collait les boutons et libellés du contenu).
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.spacing_mut().item_spacing.y = 6.0;
                             match self.settings_tab {
                                 Tab::General => self.tab_general(ui),
@@ -361,7 +369,21 @@ impl App {
         section(ui, "Live");
         ui.checkbox(&mut self.draft.confirm_stop_stream, "Demander confirmation avant d'arrêter le streaming");
         ui.checkbox(&mut self.draft.auto_hide_preview, "Pendant un live, mettre l'aperçu en pause quand MyStream n'est pas au premier plan (allège la carte graphique en jeu)");
-        ui.checkbox(&mut self.draft.light_preview, "Pendant un live, aperçu à 30 images par seconde (moins de processeur ; le live garde sa cadence)");
+        grid(ui, "apercu", |ui| {
+            ui.label("Images par seconde de l'aperçu");
+            let label = |f: u32| match f {
+                60 => "60 (le plus fluide)".to_string(),
+                30 => "30 (recommandé)".to_string(),
+                f => format!("{f} (le plus léger)"),
+            };
+            egui::ComboBox::from_id_salt("apercu-ips").selected_text(label(self.draft.preview_fps)).show_ui(ui, |ui| {
+                for f in [60, 30, 15] {
+                    ui.selectable_value(&mut self.draft.preview_fps, f, label(f));
+                }
+            });
+            ui.end_row();
+        });
+        hint(ui, "Seulement l'aperçu dans MyStream : le live et l'enregistrement gardent leur cadence. Moins d'images = moins de processeur.");
         ui.checkbox(&mut self.draft.minimize_to_tray, "Réduire dans la zone de notification (près de l'horloge)");
         section(ui, "Priorité");
         grid(ui, "priorite", |ui| {
@@ -433,7 +455,7 @@ impl App {
                 r.dedup();
                 r.len()
             };
-            hint(ui, &format!("Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {:.1} Mb/s en envoi. {}", total as f32 / 1000.0 * 1.2, if encodes > 1 { format!("{encodes} débits différents : {encodes} encodages (carte graphique un peu plus sollicitée).") } else { String::new() }));
+            hint(ui, &format!("Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {} Mb/s en envoi. {}", format!("{:.1}", total as f32 / 1000.0 * 1.2).replace('.', ","), if encodes > 1 { format!("{encodes} débits différents : {encodes} encodages (carte graphique un peu plus sollicitée).") } else { String::new() }));
             open_multi = ui.button("🔀  Choisir les plateformes (onglet Multistream)").clicked();
         }
         if open_multi {
@@ -461,9 +483,11 @@ impl App {
                 }
             });
             ui.end_row();
-            ui.label("Préréglage x264");
-            preset_combo(ui, "preset-stream", &mut d.stream.preset);
-            ui.end_row();
+            if x264(&d.stream.encoder) {
+                ui.label("Préréglage x264");
+                preset_combo(ui, "preset-stream", &mut d.stream.preset);
+                ui.end_row();
+            }
         });
         hint(ui, "Twitch accepte jusqu'à 6 000 kb/s (8 000 pour les partenaires), Kick jusqu'à 8 000 kb/s.");
         // Débit trop haut pour une plateforme utilisée : elle coupe ou dégrade le live.
@@ -823,9 +847,11 @@ impl App {
                 }
             });
             ui.end_row();
-            ui.label("Préréglage x264");
-            preset_combo(ui, "preset-rec", &mut d.record.preset);
-            ui.end_row();
+            if x264(&d.stream.encoder) && d.record.format != "webm" {
+                ui.label("Préréglage x264");
+                preset_combo(ui, "preset-rec", &mut d.record.preset);
+                ui.end_row();
+            }
         });
         hint(ui, "MKV est recommandé : le fichier reste lisible même si le PC s'arrête pendant l'enregistrement.");
     }
