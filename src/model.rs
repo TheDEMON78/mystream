@@ -283,8 +283,10 @@ pub struct Settings {
     pub auto_hide_preview: bool,
     /// Pendant un live, aperçu à 30 i/s : moins de processeur, le flux garde sa cadence.
     pub light_preview: bool,
-    /// Priorité « haute » pour MyStream (sinon « supérieure à la normale »).
-    pub high_priority: bool,
+    /// Priorité de MyStream et de ses FFmpeg : « normal », « above » ou « high ».
+    pub priority: String,
+    /// Priorité haute sur la carte graphique (seulement en administrateur).
+    pub gpu_priority: bool,
     /// Disposition des docks, barre « En direct », assistant.
     pub ui: UiSettings,
 }
@@ -394,7 +396,8 @@ impl Default for Settings {
             minimize_to_tray: false,
             auto_hide_preview: true,
             light_preview: true,
-            high_priority: false,
+            priority: "above".into(),
+            gpu_priority: false,
             ui: UiSettings::default(),
         }
     }

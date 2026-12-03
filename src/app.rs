@@ -169,9 +169,7 @@ impl App {
         app.start_engine(&cc.egui_ctx);
         crate::update::fix_shortcuts();
         crate::update::sync_installed_version();
-        if app.project.settings.high_priority {
-            crate::perf::set_priority(true);
-        }
+        crate::perf::apply(&app.project.settings.priority, app.project.settings.gpu_priority);
         app.chat.restart(&app.project.settings.chat, &app.project.settings.restream);
         app.apply_remote();
         // Tests automatiques : MYSTREAM_TEST_SETTINGS=<onglet> ouvre les paramètres.

@@ -1,50 +1,78 @@
 //! Performance quand MyStream n'est pas au premier plan (en jeu) : Windows
 //! bride les programmes en arrière-plan (minuteur à 15,6 ms, « économie
 //! d'énergie » qui ralentit le processeur). Comme OBS, MyStream demande à ne
-//! pas être bridé, garde un minuteur à 1 ms et passe en priorité haute, ainsi
-//! que les FFmpeg qu'il lance (encodage et relais du multistream).
+//! pas être bridé et garde un minuteur à 1 ms. La priorité (processeur et carte
+//! graphique) est choisie par l'utilisateur (Paramètres > Général) et vaut aussi
+//! pour les FFmpeg que MyStream lance.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// 0 = normale, 1 = supérieure à la normale, 2 = haute.
+static LEVEL: AtomicU8 = AtomicU8::new(1);
+static GPU: AtomicBool = AtomicBool::new(false);
+
+pub const LEVELS: [(&str, &str); 3] = [
+    ("normal", "Normale (le jeu passe en premier)"),
+    ("above", "Supérieure à la normale (recommandé, comme OBS)"),
+    ("high", "Haute (si le live saccade ; le reste peut ralentir)"),
+];
 
 /// À appeler une fois au démarrage.
 pub fn boost_process() {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Media::timeBeginPeriod;
-        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        use windows::Win32::System::Threading::GetCurrentProcess;
         timeBeginPeriod(1);
-        let me = GetCurrentProcess();
-        no_throttling(me);
-        if let Err(e) = SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS) {
-            log::warn!("Priorité haute refusée : {e}");
-        }
-        gpu_priority(me, "MyStream");
-        log::info!("Performance : minuteur 1 ms, pas de bridage en arrière-plan, priorité supérieure à la normale");
+        no_throttling(GetCurrentProcess());
+        log::info!("Performance : minuteur 1 ms, pas de bridage en arrière-plan");
     }
 }
 
-/// Priorité de MyStream (Paramètres > Général) : supérieure à la normale, ou haute.
-pub fn set_priority(_high: bool) {
+/// Applique le niveau choisi (« normal », « above », « high ») et la priorité sur la carte graphique.
+pub fn apply(level: &str, gpu: bool) {
+    let n = match level {
+        "normal" => 0,
+        "high" => 2,
+        _ => 1,
+    };
+    LEVEL.store(n, Ordering::Relaxed);
+    GPU.store(gpu, Ordering::Relaxed);
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
-        let class = if _high { HIGH_PRIORITY_CLASS } else { ABOVE_NORMAL_PRIORITY_CLASS };
-        match SetPriorityClass(GetCurrentProcess(), class) {
-            Ok(()) => log::info!("Priorité de MyStream : {}", if _high { "haute" } else { "supérieure à la normale" }),
+        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass};
+        let class = [NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS][n as usize];
+        let me = GetCurrentProcess();
+        match SetPriorityClass(me, class) {
+            Ok(()) => log::info!("Priorité de MyStream : {}", LEVELS[n as usize].1),
             Err(e) => log::warn!("Priorité refusée : {e}"),
         }
+        gpu_priority(me, "MyStream", gpu);
+    }
+}
+
+/// Classe de priorité des FFmpeg lancés par MyStream (indicateur de création Windows) :
+/// la même que MyStream, sans dépasser « supérieure à la normale ».
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn child_flags() -> u32 {
+    match LEVEL.load(Ordering::Relaxed) {
+        0 => 0x0000_0020, // NORMAL_PRIORITY_CLASS
+        _ => 0x0000_8000, // ABOVE_NORMAL_PRIORITY_CLASS
     }
 }
 
 /// Priorité sur la carte graphique (comme OBS lancé en administrateur) : quand un jeu
-/// sature la carte, la composition et l'encodage du live passent quand même à temps.
-/// Windows ne l'accorde qu'aux programmes lancés en administrateur.
+/// sature la carte, la composition et l'encodage du live passent quand même à temps,
+/// au prix d'un peu de fluidité pour le jeu. Windows ne l'accorde qu'en administrateur.
 #[cfg(windows)]
-unsafe fn gpu_priority(process: windows::Win32::Foundation::HANDLE, name: &str) {
-    use windows::Wdk::Graphics::Direct3D::{D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMTSetProcessSchedulingPriorityClass};
-    let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(process, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH) };
-    if status.is_ok() {
-        log::info!("{name} : priorité haute sur la carte graphique");
-    } else {
-        log::info!("{name} : priorité sur la carte graphique non accordée (lancez MyStream en administrateur pour l'obtenir)");
+unsafe fn gpu_priority(process: windows::Win32::Foundation::HANDLE, name: &str, high: bool) {
+    use windows::Wdk::Graphics::Direct3D::{D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL, D3DKMTSetProcessSchedulingPriorityClass};
+    let class = if high { D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH } else { D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL };
+    let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(process, class) };
+    match (high, status.is_ok()) {
+        (true, true) => log::info!("{name} : priorité haute sur la carte graphique"),
+        (true, false) => log::info!("{name} : priorité sur la carte graphique non accordée (lancez MyStream en administrateur)"),
+        _ => {}
     }
 }
 
@@ -80,7 +108,7 @@ pub fn boost_child(_child: &std::process::Child) {
         use std::os::windows::io::AsRawHandle;
         let h = windows::Win32::Foundation::HANDLE(_child.as_raw_handle());
         no_throttling(h);
-        gpu_priority(h, "FFmpeg");
+        gpu_priority(h, "FFmpeg", GPU.load(Ordering::Relaxed));
     }
 }
 

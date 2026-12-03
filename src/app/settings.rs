@@ -178,7 +178,8 @@ impl App {
                 d.minimize_to_tray = def.minimize_to_tray;
                 d.auto_hide_preview = def.auto_hide_preview;
                 d.light_preview = def.light_preview;
-                d.high_priority = def.high_priority;
+                d.priority = def.priority;
+                d.gpu_priority = def.gpu_priority;
             }
             Tab::Audio => {
                 d.audio.mic_device = def.audio.mic_device;
@@ -321,8 +322,8 @@ impl App {
         self.draft.restream_only_if_chosen();
         let chat_changed = self.draft.chat != s.chat || self.draft.restream != s.restream || self.draft.stream.service != s.stream.service;
         self.acc_form.save();
-        if self.draft.high_priority != self.project.settings.high_priority {
-            crate::perf::set_priority(self.draft.high_priority);
+        if (&self.draft.priority, self.draft.gpu_priority) != (&self.project.settings.priority, self.project.settings.gpu_priority) {
+            crate::perf::apply(&self.draft.priority, self.draft.gpu_priority);
         }
         self.project.settings = self.draft.clone();
         // Volumes et filtres : ceux du mixeur ; micro et son du bureau : ceux de l'onglet Audio.
@@ -360,10 +361,23 @@ impl App {
         section(ui, "Live");
         ui.checkbox(&mut self.draft.confirm_stop_stream, "Demander confirmation avant d'arrêter le streaming");
         ui.checkbox(&mut self.draft.auto_hide_preview, "Pendant un live, mettre l'aperçu en pause quand MyStream n'est pas au premier plan (allège la carte graphique en jeu)");
-        ui.checkbox(&mut self.draft.high_priority, "Priorité haute pour MyStream (sinon « supérieure à la normale », comme OBS) : si le live saccade en jeu");
-        hint(ui, "Pour la priorité sur la carte graphique (image du live fluide même quand le jeu sature la carte), lancez MyStream en administrateur, comme OBS.");
         ui.checkbox(&mut self.draft.light_preview, "Pendant un live, aperçu à 30 images par seconde (moins de processeur ; le live garde sa cadence)");
         ui.checkbox(&mut self.draft.minimize_to_tray, "Réduire dans la zone de notification (près de l'horloge)");
+        section(ui, "Priorité");
+        grid(ui, "priorite", |ui| {
+            ui.label("Priorité de MyStream");
+            let p = &mut self.draft.priority;
+            let label = crate::perf::LEVELS.iter().find(|(k, _)| k == p).map(|(_, l)| *l).unwrap_or(crate::perf::LEVELS[1].1);
+            egui::ComboBox::from_id_salt("priorite").width(360.0).selected_text(label).show_ui(ui, |ui| {
+                for (k, l) in crate::perf::LEVELS {
+                    ui.selectable_value(p, k.to_string(), l);
+                }
+            });
+            ui.end_row();
+        });
+        hint(ui, "S'applique aussi à l'encodage (FFmpeg), sans dépasser « supérieure à la normale ».");
+        ui.checkbox(&mut self.draft.gpu_priority, "Priorité haute sur la carte graphique (live fluide quand le jeu sature la carte)");
+        hint(ui, "Le jeu peut perdre quelques images par seconde. Windows ne l'accorde que si MyStream est lancé en administrateur, comme OBS.");
         section(ui, "Mises à jour");
         ui.checkbox(&mut self.draft.auto_update, "Installer automatiquement les mises à jour");
         hint(ui, "MyStream vérifie au démarrage puis toutes les 30 minutes. La mise à jour se télécharge en arrière-plan, jamais pendant un live ou un enregistrement, et s'applique au prochain lancement.");

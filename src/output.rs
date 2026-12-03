@@ -88,7 +88,7 @@ fn command() -> Command {
     {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW (pas de console) + ABOVE_NORMAL_PRIORITY_CLASS (garde la cadence en jeu).
-        c.creation_flags(0x0800_0000 | 0x0000_8000);
+        c.creation_flags(0x0800_0000 | crate::perf::child_flags());
     }
     c
 }
