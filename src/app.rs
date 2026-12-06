@@ -1323,7 +1323,7 @@ impl App {
                         if ui.button(w.label()).clicked() {
                             ui.close();
                             let name: String = w.title.chars().take(40).collect();
-                            self.add(&name, SourceKind::Window { title: w.title, class: w.class, exe: w.exe, audio: true, client_area: true, cursor: true });
+                            self.add(&name, SourceKind::Window { title: w.title, class: w.class, exe: w.exe, audio: true, client_area: false, cursor: false });
                         }
                     }
                 });
@@ -2066,7 +2066,12 @@ impl eframe::App for App {
         let paused = minimized || (self.project.settings.auto_hide_preview && self.live(Kind::Stream) && !focused);
         self.shared.preview_paused.store(paused, std::sync::atomic::Ordering::Relaxed);
         // Aperçu limité à la cadence choisie (le live et l'enregistrement gardent la leur).
-        let pf = self.project.settings.preview_fps;
+        let pf = match self.project.settings.preview_fps {
+            // Automatique, comme la 0.1.36 : allégé à 30 i/s pendant le live.
+            0 if self.live(Kind::Stream) => 30,
+            0 | 1 => 0,
+            f => f,
+        };
         let ms = if pf == 0 || pf >= self.project.settings.fps { 0 } else { 1000 / pf };
         self.shared.preview_interval_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
         self.tray_tick(ctx, minimized);

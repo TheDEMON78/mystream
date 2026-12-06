@@ -646,6 +646,7 @@ mod platform {
     struct Handler {
         slot: Slot,
         status: Arc<Status>,
+        scratch: Vec<u8>,
         client_of: Option<isize>,
         /// Intérieur de la fenêtre, recalculé deux fois par seconde (appel au gestionnaire de fenêtres).
         area: Option<(Instant, (u32, u32, u32, u32))>,
@@ -678,21 +679,13 @@ mod platform {
     }
 
     impl Handler {
-        /// Lit l'image (recadrée sur la carte graphique si besoin) comme la version 0.1.36,
-        /// mais en une seule copie en mémoire au lieu de deux.
+        /// Lit l'image exactement comme la 0.1.36 (tampon de travail réutilisé),
+        /// recadrée sur la carte graphique seulement si l'option est cochée.
         fn read(&mut self, frame: &mut WcFrame, area: (u32, u32, u32, u32)) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
             let (x, y, w, h) = area;
             let full = x == 0 && y == 0 && w == frame.width() && h == frame.height();
             let buffer = if full { frame.buffer()? } else { frame.buffer_crop(x, y, x + w, y + h)? };
-            if buffer.has_padding() {
-                let mut data = Vec::new();
-                let n = buffer.as_nopadding_buffer(&mut data).len();
-                data.truncate(n);
-                Ok(data)
-            } else {
-                let mut data = Vec::new();
-                Ok(buffer.as_nopadding_buffer(&mut data).to_vec())
-            }
+            Ok(buffer.as_nopadding_buffer(&mut self.scratch).to_vec())
         }
     }
 
@@ -701,7 +694,7 @@ mod platform {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, client_of: ctx.flags.2, area: None })
+            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, scratch: Vec::new(), client_of: ctx.flags.2, area: None })
         }
 
         fn on_frame_arrived(&mut self, frame: &mut WcFrame, control: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -933,7 +926,7 @@ mod platform {
                 let r = if screen {
                     capture_game_screen(hwnd, fps, &slot, &status)
                 } else {
-                    capture_window(window, fps, &slot, &status, false, WindowOptions { client_area: true, cursor: false }, other)
+                    capture_window(window, fps, &slot, &status, false, WindowOptions { client_area: false, cursor: false }, other)
                 };
                 if let Err(e) = r {
                     status.fail(format!("Capture du jeu impossible : {e}"));

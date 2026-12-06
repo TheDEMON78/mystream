@@ -397,18 +397,19 @@ impl App {
         grid(ui, "apercu", |ui| {
             ui.label("Images par seconde de l'aperçu");
             let label = |f: u32| match f {
-                0 => "Comme le live (le plus fluide)".to_string(),
+                0 => "Automatique : 30 pendant le live (recommandé)".to_string(),
+                1 => "Toujours comme le live".to_string(),
                 30 => "30 (plus léger)".to_string(),
                 f => format!("{f} (le plus léger)"),
             };
             egui::ComboBox::from_id_salt("apercu-ips").selected_text(label(self.draft.preview_fps)).show_ui(ui, |ui| {
-                for f in [0, 30, 15] {
+                for f in [0, 1, 30, 15] {
                     ui.selectable_value(&mut self.draft.preview_fps, f, label(f));
                 }
             });
             ui.end_row();
         });
-        hint(ui, "Seulement l'aperçu dans MyStream : le live et l'enregistrement gardent leur cadence. Moins d'images = moins de processeur.");
+        hint(ui, "Seulement l'aperçu dans MyStream : le live et l'enregistrement gardent leur cadence. Moins d'images dans l'aperçu = plus de carte graphique pour le live, donc un live plus fluide pour les spectateurs.");
         ui.checkbox(&mut self.draft.minimize_to_tray, "Réduire dans la zone de notification (près de l'horloge)");
         section(ui, "Priorité");
         grid(ui, "priorite", |ui| {

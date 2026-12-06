@@ -281,9 +281,11 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// Pendant un live, ne plus redessiner l'aperçu quand MyStream n'est pas au premier plan.
     pub auto_hide_preview: bool,
-    /// Images par seconde de l'aperçu (le live garde sa cadence) : 0 = comme le live, 30 ou 15.
-    /// Nouveau nom de réglage : l'aperçu repart à la cadence du live pour tout le monde.
-    #[serde(default, rename = "preview_ips")]
+    /// Images par seconde de l'aperçu (le live garde sa cadence) : 0 = automatique comme la
+    /// 0.1.36 (allégé à 30 pendant le live, pour laisser la carte graphique au flux),
+    /// 1 = toujours comme le live, 30 ou 15.
+    /// Nouveau nom de réglage : tout le monde repart sur le réglage de la 0.1.36.
+    #[serde(default, rename = "apercu_ips")]
     pub preview_fps: u32,
     /// Priorité de MyStream et de ses FFmpeg : « normal », « above » ou « high ».
     pub priority: String,
@@ -425,9 +427,11 @@ pub enum SourceKind {
         #[serde(default)]
         audio: bool,
         /// Intérieur de la fenêtre seulement (sans bordure ni barre de titre), comme OBS.
-        #[serde(default = "yes")]
+        /// Désactivé par défaut : la capture reste celle de la 0.1.36, la plus fluide.
+        /// (Nouveaux noms de réglage : les sources existantes repartent sans.)
+        #[serde(default, rename = "interieur")]
         client_area: bool,
-        #[serde(default = "yes")]
+        #[serde(default, rename = "curseur")]
         cursor: bool,
     },
     /// Capture de jeu automatique : le jeu en plein écran (ou fenêtré sans bordure), avec son son.
