@@ -26,7 +26,8 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 10] = [Tab::General, Tab::Stream, Tab::Multistream, Tab::Restream, Tab::Chat, Tab::Video, Tab::Record, Tab::Audio, Tab::StreamDeck, Tab::Hotkeys];
+    const ALL: [Tab; 10] =
+        [Tab::General, Tab::Stream, Tab::Multistream, Tab::Restream, Tab::Chat, Tab::Video, Tab::Record, Tab::Audio, Tab::StreamDeck, Tab::Hotkeys];
 
     pub fn from_index(n: usize) -> Self {
         Self::ALL[n.min(Self::ALL.len() - 1)]
@@ -160,7 +161,23 @@ fn key_code(k: egui::Key) -> Option<String> {
         return None;
     }
     let ok = name.starts_with('F') && name[1..].parse::<u8>().is_ok()
-        || matches!(name, "Space" | "Enter" | "Tab" | "Backspace" | "Insert" | "Delete" | "Home" | "End" | "PageUp" | "PageDown" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight");
+        || matches!(
+            name,
+            "Space"
+                | "Enter"
+                | "Tab"
+                | "Backspace"
+                | "Insert"
+                | "Delete"
+                | "Home"
+                | "End"
+                | "PageUp"
+                | "PageDown"
+                | "ArrowUp"
+                | "ArrowDown"
+                | "ArrowLeft"
+                | "ArrowRight"
+        );
     ok.then(|| name.to_string())
 }
 
@@ -264,25 +281,28 @@ impl App {
                         ui.set_max_width(content_w);
                         ui.label(RichText::new(self.settings_tab.label()).family(theme::bold()).size(16.0));
                         ui.add_space(4.0);
-                        egui::ScrollArea::vertical().id_salt(("parametres", self.settings_tab as u8)).auto_shrink(false).max_height(body_h - 30.0).show(ui, |ui| {
-                            ui.set_max_width(content_w - 12.0);
-                            // Espacement normal entre éléments côte à côte (la colonne des onglets
-                            // le met à zéro, ce qui collait les boutons et libellés du contenu).
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            match self.settings_tab {
-                                Tab::General => self.tab_general(ui),
-                                Tab::Stream => self.tab_stream(ui),
-                                Tab::Multistream => self.tab_multistream(ui),
-                                Tab::Restream => self.tab_restream(ui),
-                                Tab::Chat => self.tab_chat(ui),
-                                Tab::Video => self.tab_video(ui),
-                                Tab::Record => self.tab_record(ui),
-                                Tab::Audio => self.tab_audio(ui),
-                                Tab::StreamDeck => self.tab_streamdeck(ui),
-                                Tab::Hotkeys => self.tab_hotkeys(ui),
-                            }
-                        });
+                        egui::ScrollArea::vertical().id_salt(("parametres", self.settings_tab as u8)).auto_shrink(false).max_height(body_h - 30.0).show(
+                            ui,
+                            |ui| {
+                                ui.set_max_width(content_w - 12.0);
+                                // Espacement normal entre éléments côte à côte (la colonne des onglets
+                                // le met à zéro, ce qui collait les boutons et libellés du contenu).
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                match self.settings_tab {
+                                    Tab::General => self.tab_general(ui),
+                                    Tab::Stream => self.tab_stream(ui),
+                                    Tab::Multistream => self.tab_multistream(ui),
+                                    Tab::Restream => self.tab_restream(ui),
+                                    Tab::Chat => self.tab_chat(ui),
+                                    Tab::Video => self.tab_video(ui),
+                                    Tab::Record => self.tab_record(ui),
+                                    Tab::Audio => self.tab_audio(ui),
+                                    Tab::StreamDeck => self.tab_streamdeck(ui),
+                                    Tab::Hotkeys => self.tab_hotkeys(ui),
+                                }
+                            },
+                        );
                     });
                 });
                 ui.add_space(6.0);
@@ -368,7 +388,10 @@ impl App {
     fn tab_general(&mut self, ui: &mut egui::Ui) {
         section(ui, "Live");
         ui.checkbox(&mut self.draft.confirm_stop_stream, "Demander confirmation avant d'arrêter le streaming");
-        ui.checkbox(&mut self.draft.auto_hide_preview, "Pendant un live, mettre l'aperçu en pause quand MyStream n'est pas au premier plan (allège la carte graphique en jeu)");
+        ui.checkbox(
+            &mut self.draft.auto_hide_preview,
+            "Pendant un live, mettre l'aperçu en pause quand MyStream n'est pas au premier plan (allège la carte graphique en jeu)",
+        );
         grid(ui, "apercu", |ui| {
             ui.label("Images par seconde de l'aperçu");
             let label = |f: u32| match f {
@@ -402,7 +425,10 @@ impl App {
         hint(ui, "Le jeu peut perdre quelques images par seconde. Windows ne l'accorde que si MyStream est lancé en administrateur, comme OBS.");
         section(ui, "Mises à jour");
         ui.checkbox(&mut self.draft.auto_update, "Installer automatiquement les mises à jour");
-        hint(ui, "MyStream vérifie au démarrage puis toutes les 30 minutes. La mise à jour se télécharge en arrière-plan, jamais pendant un live ou un enregistrement, et s'applique au prochain lancement.");
+        hint(
+            ui,
+            "MyStream vérifie au démarrage puis toutes les 30 minutes. La mise à jour se télécharge en arrière-plan, jamais pendant un live ou un enregistrement, et s'applique au prochain lancement.",
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Version installée : {}", super::version_label())).color(theme::MUTED));
             if ui.button("Rechercher maintenant").clicked() {
@@ -447,7 +473,12 @@ impl App {
         let mut open_multi = false;
         if d.stream.service == "multi" {
             let n = d.multistream.destinations.iter().filter(|x| x.enabled).count();
-            hint(ui, &format!("MyStream encode le live une seule fois et l'envoie lui-même à chaque plateforme, sans réencodage : plus besoin de l'application Restream. {n} plateforme(s) activée(s)."));
+            hint(
+                ui,
+                &format!(
+                    "MyStream encode le live une seule fois et l'envoie lui-même à chaque plateforme, sans réencodage : plus besoin de l'application Restream. {n} plateforme(s) activée(s)."
+                ),
+            );
             let total: u32 = d.multistream.destinations.iter().filter(|x| x.enabled).map(|x| x.bitrate(d.stream.video_bitrate) + d.stream.audio_bitrate).sum();
             let encodes = {
                 let mut r: Vec<u32> = d.multistream.destinations.iter().filter(|x| x.enabled).map(|x| x.bitrate(d.stream.video_bitrate)).collect();
@@ -455,7 +486,18 @@ impl App {
                 r.dedup();
                 r.len()
             };
-            hint(ui, &format!("Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {} Mb/s en envoi. {}", format!("{:.1}", total as f32 / 1000.0 * 1.2).replace('.', ","), if encodes > 1 { format!("{encodes} débits différents : {encodes} encodages (carte graphique un peu plus sollicitée).") } else { String::new() }));
+            hint(
+                ui,
+                &format!(
+                    "Votre connexion envoie le flux une fois par plateforme : prévoyez au moins {} Mb/s en envoi. {}",
+                    format!("{:.1}", total as f32 / 1000.0 * 1.2).replace('.', ","),
+                    if encodes > 1 {
+                        format!("{encodes} débits différents : {encodes} encodages (carte graphique un peu plus sollicitée).")
+                    } else {
+                        String::new()
+                    }
+                ),
+            );
             open_multi = ui.button("🔀  Choisir les plateformes (onglet Multistream)").clicked();
         }
         if open_multi {
@@ -500,7 +542,14 @@ impl App {
         if let Some(max) = limit.filter(|m| d.stream.video_bitrate > *m) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(format!("{} kb/s, c'est plus que ce qu'accepte une de vos plateformes ({max} kb/s) : elle risque de couper ou de saccader.", d.stream.video_bitrate)).size(12.0).color(theme::DANGER));
+                ui.label(
+                    RichText::new(format!(
+                        "{} kb/s, c'est plus que ce qu'accepte une de vos plateformes ({max} kb/s) : elle risque de couper ou de saccader.",
+                        d.stream.video_bitrate
+                    ))
+                    .size(12.0)
+                    .color(theme::DANGER),
+                );
                 if ui.button(format!("Régler sur {max} kb/s")).clicked() {
                     d.stream.video_bitrate = max;
                 }
@@ -518,7 +567,10 @@ impl App {
                 }
             });
         }
-        hint(ui, "MyStream envoie le live directement à plusieurs plateformes en même temps, sans réencodage (comme l'application Restream, mais intégré). Une plateforme qui tombe ne coupe pas les autres et se reconnecte toute seule.");
+        hint(
+            ui,
+            "MyStream envoie le live directement à plusieurs plateformes en même temps, sans réencodage (comme l'application Restream, mais intégré). Une plateforme qui tombe ne coupe pas les autres et se reconnecte toute seule.",
+        );
         section(ui, "Plateformes");
         let mut remove = None;
         let common = self.draft.stream.video_bitrate;
@@ -596,7 +648,9 @@ impl App {
             self.draft.multistream.destinations.remove(i);
         }
         ui.menu_button("➕  Ajouter une plateforme", |ui| {
-            for (p, l) in [("twitch", "Twitch"), ("kick", "Kick"), ("youtube", "YouTube"), ("facebook", "Facebook Live"), ("custom", "Serveur RTMP personnalisé")] {
+            for (p, l) in
+                [("twitch", "Twitch"), ("kick", "Kick"), ("youtube", "YouTube"), ("facebook", "Facebook Live"), ("custom", "Serveur RTMP personnalisé")]
+            {
                 if ui.button(l).clicked() {
                     self.draft.multistream.destinations.push(crate::model::Destination::new(p));
                     ui.close();
@@ -605,8 +659,14 @@ impl App {
         });
 
         section(ui, "Comptes : titre, catégorie et spectateurs");
-        hint(ui, "Facultatif : connectez vos comptes pour changer le titre et la catégorie sur les deux plateformes d'un coup (dock « Titre et catégorie ») et voir vos spectateurs. Le live fonctionne sans.");
-        hint(ui, &format!("Il faut une application développeur gratuite par plateforme. Indiquez-y cette adresse de redirection : {}", crate::accounts::REDIRECT));
+        hint(
+            ui,
+            "Facultatif : connectez vos comptes pour changer le titre et la catégorie sur les deux plateformes d'un coup (dock « Titre et catégorie ») et voir vos spectateurs. Le live fonctionne sans.",
+        );
+        hint(
+            ui,
+            &format!("Il faut une application développeur gratuite par plateforme. Indiquez-y cette adresse de redirection : {}", crate::accounts::REDIRECT),
+        );
         if ui.button("📋  Copier l'adresse de redirection").clicked() {
             ui.ctx().copy_text(crate::accounts::REDIRECT.to_string());
             self.notify("Adresse de redirection copiée.", false);
@@ -762,7 +822,8 @@ impl App {
                 for m in ["off", "restream", "direct"] {
                     let allowed = m != "restream" || restream_chosen;
                     ui.add_enabled_ui(allowed, |ui| {
-                        ui.selectable_value(&mut c.mode, m.to_string(), label(m)).on_disabled_hover_text("Choisissez Restream comme service (Paramètres > Stream) pour l'utiliser.");
+                        ui.selectable_value(&mut c.mode, m.to_string(), label(m))
+                            .on_disabled_hover_text("Choisissez Restream comme service (Paramètres > Stream) pour l'utiliser.");
                     });
                 }
             });
@@ -777,8 +838,14 @@ impl App {
             }
         });
         match c.mode.as_str() {
-            "restream" => hint(ui, "Restream regroupe les chats de Twitch et de Kick via leurs API officielles (badges et emotes inclus). Pour Kick, Restream doit être joignable en HTTPS (voir sa documentation)."),
-            "direct" => hint(ui, "Kick : MyStream lit la page de chat officielle de votre chaîne (celle que Kick fournit pour OBS), avec ses badges et emotes. Aucun compte n'est nécessaire."),
+            "restream" => hint(
+                ui,
+                "Restream regroupe les chats de Twitch et de Kick via leurs API officielles (badges et emotes inclus). Pour Kick, Restream doit être joignable en HTTPS (voir sa documentation).",
+            ),
+            "direct" => hint(
+                ui,
+                "Kick : MyStream lit la page de chat officielle de votre chaîne (celle que Kick fournit pour OBS), avec ses badges et emotes. Aucun compte n'est nécessaire.",
+            ),
             _ => {}
         }
     }

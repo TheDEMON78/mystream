@@ -81,7 +81,11 @@ fn kind_of(src: &Value, project: &Project) -> Option<SourceKind> {
         },
         "wasapi_process_output_capture" => SourceKind::AppAudio { exe: s["window"].as_str().unwrap_or("").rsplit(':').next().unwrap_or("").to_string() },
         "browser_source" => SourceKind::Browser {
-            url: if s["is_local_file"].as_bool().unwrap_or(false) { s["local_file"].as_str()?.to_string() } else { s["url"].as_str().unwrap_or("").to_string() },
+            url: if s["is_local_file"].as_bool().unwrap_or(false) {
+                s["local_file"].as_str()?.to_string()
+            } else {
+                s["url"].as_str().unwrap_or("").to_string()
+            },
             width: s["width"].as_u64().unwrap_or(800) as u32,
             height: s["height"].as_u64().unwrap_or(600) as u32,
             css: s["css"].as_str().map(String::from).unwrap_or_else(crate::model::browser_css),

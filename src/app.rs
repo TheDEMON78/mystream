@@ -77,6 +77,10 @@ pub struct App {
     /// Serveur obs-websocket (Stream Deck…).
     remote: Option<Remote>,
     last_snapshot: control::Snapshot,
+    /// Dernière comparaison d'état pour les événements obs-websocket.
+    last_events: Instant,
+    /// Réveille l'interface (requêtes du Stream Deck quand la fenêtre est réduite).
+    egui_ctx: egui::Context,
     hotkey_manager: Option<global_hotkey::GlobalHotKeyManager>,
     hotkeys: Vec<(global_hotkey::hotkey::HotKey, &'static str)>,
     update: crate::update::Shared,
@@ -150,6 +154,8 @@ impl App {
             autotest: std::env::var("MYSTREAM_AUTOTEST").ok().and_then(|v| v.parse().ok()).map(|s| (Instant::now(), s)),
             remote: None,
             last_snapshot: Default::default(),
+            last_events: Instant::now(),
+            egui_ctx: cc.egui_ctx.clone(),
             hotkey_manager: None,
             hotkeys: Vec::new(),
             update: Default::default(),
@@ -236,12 +242,7 @@ impl App {
         if self.project.settings.studio {
             scenes.push(self.project.preview);
         }
-        self.project
-            .scenes
-            .iter()
-            .filter(|sc| scenes.contains(&sc.id))
-            .flat_map(|sc| sc.items.iter().filter(|i| i.visible).map(|i| i.source))
-            .collect()
+        self.project.scenes.iter().filter(|sc| scenes.contains(&sc.id)).flat_map(|sc| sc.items.iter().filter(|i| i.visible).map(|i| i.source)).collect()
     }
 
     /// Sources de la scène à l'antenne (et de la scène quittée pendant une transition).
@@ -377,15 +378,14 @@ impl App {
                     point: Duration::from_millis(t.stinger_point_ms as u64),
                     first: None,
                 });
-                *self.shared.transition.lock() =
-                    Some(TransitionRun {
-                        from,
-                        kind: t.kind,
-                        start: Instant::now(),
-                        duration: Duration::from_millis(t.duration_ms as u64),
-                        stinger,
-                        direction: t.direction.clone(),
-                    });
+                *self.shared.transition.lock() = Some(TransitionRun {
+                    from,
+                    kind: t.kind,
+                    start: Instant::now(),
+                    duration: Duration::from_millis(t.duration_ms as u64),
+                    stinger,
+                    direction: t.direction.clone(),
+                });
             }
             self.leaving = self.shown;
             self.shown = self.project.current;
@@ -796,13 +796,8 @@ impl App {
                         }
                         // Clic droit : le menu de la version Electron.
                         let kind_label = src.kind.label();
-                        let candidates: Vec<(u64, String)> = self
-                            .project
-                            .sources
-                            .iter()
-                            .filter(|s| s.id != *source && s.kind.label() == kind_label)
-                            .map(|s| (s.id, s.name.clone()))
-                            .collect();
+                        let candidates: Vec<(u64, String)> =
+                            self.project.sources.iter().filter(|s| s.id != *source && s.kind.label() == kind_label).map(|s| (s.id, s.name.clone())).collect();
                         r.context_menu(|ui| {
                             let chosen = std::cell::RefCell::new(None::<String>);
                             let pick = |ui: &mut egui::Ui, text: &str, action: &str| {
@@ -1237,16 +1232,11 @@ impl App {
         let avail = (ui.available_size() - vec2(0.0, 42.0)).max(Vec2::ZERO);
         let paused = self.shared.preview_paused.load(std::sync::atomic::Ordering::Relaxed);
         if self.preview_hidden || paused {
-            let text = if paused { "Aperçu en pause pendant le live : MyStream n'est pas au premier plan" } else { "Aperçu masqué (allège la carte graphique)" };
+            let text =
+                if paused { "Aperçu en pause pendant le live : MyStream n'est pas au premier plan" } else { "Aperçu masqué (allège la carte graphique)" };
             let (r, _) = ui.allocate_exact_size(avail, Sense::hover());
             ui.painter().rect_filled(r, 0.0, Color32::from_rgb(0x0c, 0x0d, 0x10));
-            ui.painter().text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(14.0),
-                theme::MUTED,
-            );
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), theme::MUTED);
         } else if !self.project.settings.studio {
             self.canvas_view(ui, program, self.project.current, true, avail);
         } else {
@@ -1376,7 +1366,9 @@ impl App {
                 self.add(&name, SourceKind::Media { path: path.to_string_lossy().into_owned(), looping: true });
             }
         }
-        if cfg!(windows) && ui.button("🌐 Navigateur (alertes, widgets)").on_hover_text("Page web transparente : alertes Streamlabs, StreamElements, widgets…").clicked() {
+        if cfg!(windows)
+            && ui.button("🌐 Navigateur (alertes, widgets)").on_hover_text("Page web transparente : alertes Streamlabs, StreamElements, widgets…").clicked()
+        {
             ui.close();
             self.add("Navigateur", SourceKind::Browser { url: String::new(), width: 800, height: 600, css: crate::model::browser_css(), audio: true });
         }
@@ -1567,7 +1559,13 @@ impl App {
                         .color(theme::MUTED),
                 );
                 changed |= ui.checkbox(audio, "Capturer le son du jeu").changed();
-                let label = |m: &str| if m == "window" { "Fenêtre du jeu : pour un jeu qui ne couvre pas tout l'écran" } else { "Écran du jeu : la plus fluide (recommandée)" };
+                let label = |m: &str| {
+                    if m == "window" {
+                        "Fenêtre du jeu : pour un jeu qui ne couvre pas tout l'écran"
+                    } else {
+                        "Écran du jeu : la plus fluide (recommandée)"
+                    }
+                };
                 egui::ComboBox::from_label("Méthode").selected_text(label(method)).show_ui(ui, |ui| {
                     for m in ["screen", "window"] {
                         changed |= ui.selectable_value(method, m.to_string(), label(m)).changed();
@@ -1734,7 +1732,8 @@ impl App {
         // Poignées de l'élément sélectionné (comme OBS) : coins = proportions gardées
         // (Maj : libre), côtés = étirement dans un seul sens.
         let to_screen = |r: Rect| Rect::from_min_max(rect.min + r.min.to_vec2() * k, rect.min + r.max.to_vec2() * k);
-        let selected_rect = self.selected.and_then(|sel| self.project.scene(scene_id)?.items.iter().find(|i| i.id == sel && i.visible).and_then(&item_rect).map(|r| (sel, r)));
+        let selected_rect =
+            self.selected.and_then(|sel| self.project.scene(scene_id)?.items.iter().find(|i| i.id == sel && i.visible).and_then(&item_rect).map(|r| (sel, r)));
         let handle_at = |p: Pos2| -> Option<usize> {
             let (_, r) = selected_rect?;
             HANDLES.iter().position(|h| (handle_pos(to_screen(r), *h) - p).length() <= 7.0)
@@ -1917,7 +1916,12 @@ impl App {
                 let step = if ui.input(|i| i.modifiers.shift) { 10.0 } else { 1.0 };
                 let (mut dx, mut dy) = (0.0, 0.0);
                 ui.input(|i| {
-                    for (key, d) in [(egui::Key::ArrowLeft, (-step, 0.0)), (egui::Key::ArrowRight, (step, 0.0)), (egui::Key::ArrowUp, (0.0, -step)), (egui::Key::ArrowDown, (0.0, step))] {
+                    for (key, d) in [
+                        (egui::Key::ArrowLeft, (-step, 0.0)),
+                        (egui::Key::ArrowRight, (step, 0.0)),
+                        (egui::Key::ArrowUp, (0.0, -step)),
+                        (egui::Key::ArrowDown, (0.0, step)),
+                    ] {
                         if i.key_pressed(key) {
                             dx += d.0;
                             dy += d.1;
@@ -2032,7 +2036,11 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("MyStream natif 0.1.{n} est installé.")).color(OK));
                     let b = ui.add_enabled(!busy, egui::Button::new("Redémarrer maintenant"));
-                    let b = if busy { b.on_disabled_hover_text("Arrêtez le streaming et l'enregistrement d'abord") } else { b.on_hover_text("Sinon, la nouvelle version sera utilisée au prochain lancement") };
+                    let b = if busy {
+                        b.on_disabled_hover_text("Arrêtez le streaming et l'enregistrement d'abord")
+                    } else {
+                        b.on_hover_text("Sinon, la nouvelle version sera utilisée au prochain lancement")
+                    };
                     if b.clicked() {
                         self.project.save();
                         crate::update::restart();
@@ -2173,7 +2181,8 @@ fn transition_editor(ui: &mut egui::Ui, t: &mut crate::model::Transition, id: &s
             t.stinger_file = p.to_string_lossy().into_owned();
             changed = true;
         }
-        ui.label(RichText::new("Point de coupe (ms)").color(theme::MUTED)).on_hover_text("Moment de la vidéo où la scène change (quand l'animation couvre l'écran)");
+        ui.label(RichText::new("Point de coupe (ms)").color(theme::MUTED))
+            .on_hover_text("Moment de la vidéo où la scène change (quand l'animation couvre l'écran)");
         changed |= ui.add_sized([full(ui), 26.0], egui::DragValue::new(&mut t.stinger_point_ms).range(0..=20000).speed(10)).changed();
         changed |= ui.checkbox(&mut t.stinger_audio, "Son de l'animation").changed();
         return changed;

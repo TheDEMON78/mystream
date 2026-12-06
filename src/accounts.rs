@@ -171,9 +171,7 @@ fn b64url(b: &[u8]) -> String {
 }
 
 fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 fn decode(s: &str) -> String {
@@ -251,7 +249,10 @@ fn wait_callback(state: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<
         let page = format!(
             "<!doctype html><meta charset=utf-8><title>MyStream</title><body style=\"font-family:Segoe UI,sans-serif;background:#16161c;color:#eee;display:grid;place-items:center;height:90vh\"><h2>{text}</h2></body>"
         );
-        let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes());
+        let _ = sock.write_all(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+                .as_bytes(),
+        );
         return if ok { query_param(query, "code").ok_or_else(|| "Code d'autorisation absent.".into()) } else { Err(text) };
     }
     Err("Délai dépassé : la connexion n'a pas été validée dans le navigateur.".into())
@@ -343,7 +344,12 @@ fn token(p: &str) -> Result<Account, String> {
         return Err(format!("{} : connexion expirée, reconnectez le compte.", name(p)));
     }
     let url = if p == "kick" { "https://id.kick.com/oauth/token" } else { "https://id.twitch.tv/oauth2/token" };
-    let form = [("grant_type", "refresh_token"), ("refresh_token", a.refresh_token.as_str()), ("client_id", a.client_id.as_str()), ("client_secret", a.client_secret.as_str())];
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", a.refresh_token.as_str()),
+        ("client_id", a.client_id.as_str()),
+        ("client_secret", a.client_secret.as_str()),
+    ];
     let (code, v) = read(agent().post(url).send_form(form))?;
     if code >= 400 || v["access_token"].as_str().is_none() {
         return Err(format!("{} : connexion expirée, reconnectez le compte (Paramètres > Multistream).", name(p)));
@@ -415,7 +421,11 @@ fn twitch_id() -> Result<String, String> {
 pub fn twitch_stream_key() -> Result<String, String> {
     let id = twitch_id()?;
     let v = get("twitch", &format!("https://api.twitch.tv/helix/streams/key?broadcaster_id={id}"))?;
-    v["data"][0]["stream_key"].as_str().filter(|k| !k.is_empty()).map(String::from).ok_or_else(|| "Twitch n'a pas fourni la clé : reconnectez le compte.".into())
+    v["data"][0]["stream_key"]
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+        .ok_or_else(|| "Twitch n'a pas fourni la clé : reconnectez le compte.".into())
 }
 
 /// Serveur et clé de stream du compte Kick connecté (Kick les change souvent).
@@ -462,7 +472,11 @@ pub fn live_info() -> Vec<(String, PlatformInfo)> {
     PLATFORMS
         .iter()
         .map(|p| {
-            let i = if !account(p).connected() { PlatformInfo::default() } else { info(p).unwrap_or_else(|e| PlatformInfo { connected: true, error: Some(e), ..Default::default() }) };
+            let i = if !account(p).connected() {
+                PlatformInfo::default()
+            } else {
+                info(p).unwrap_or_else(|e| PlatformInfo { connected: true, error: Some(e), ..Default::default() })
+            };
             (p.to_string(), i)
         })
         .collect()

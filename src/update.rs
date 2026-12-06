@@ -193,12 +193,7 @@ pub fn fix_shortcuts() {
         let quote = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
         let mut script = String::from("$w = New-Object -ComObject WScript.Shell; ");
         for l in links.iter().filter(|l| l.exists()) {
-            script += &format!(
-                "$s = $w.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.IconLocation = '{},0'; $s.Save(); ",
-                quote(l),
-                quote(&exe),
-                quote(&ico)
-            );
+            script += &format!("$s = $w.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.IconLocation = '{},0'; $s.Save(); ", quote(l), quote(&exe), quote(&ico));
         }
         use std::os::windows::process::CommandExt;
         let ok = std::process::Command::new("powershell")

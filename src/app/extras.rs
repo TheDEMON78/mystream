@@ -83,7 +83,8 @@ fn make_tray(live: bool) -> Option<Tray> {
     menu.append(&stream).ok()?;
     menu.append(&PredefinedMenuItem::separator()).ok()?;
     menu.append(&quit).ok()?;
-    let tray = tray_icon::TrayIconBuilder::new().with_icon(icon).with_tooltip("MyStream").with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok()?;
+    let tray =
+        tray_icon::TrayIconBuilder::new().with_icon(icon).with_tooltip("MyStream").with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok()?;
     Some(Tray { _icon: tray, show: show.id().clone(), stream: stream.id().clone(), quit: quit.id().clone() })
 }
 
@@ -101,7 +102,8 @@ impl App {
             let Some(tray) = &self.tray else { return };
             let mut show = false;
             while let Ok(e) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                show |= matches!(e, tray_icon::TrayIconEvent::DoubleClick { .. } | tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, .. });
+                show |=
+                    matches!(e, tray_icon::TrayIconEvent::DoubleClick { .. } | tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, .. });
             }
             let (show_id, stream_id, quit_id) = (tray.show.clone(), tray.stream.clone(), tray.quit.clone());
             while let Ok(e) = tray_icon::menu::MenuEvent::receiver().try_recv() {
@@ -135,26 +137,36 @@ impl App {
         let lost = self.live_lost();
         let frames = (elapsed.as_secs_f32() * self.project.settings.fps as f32).max(1.0);
         let platforms = self.live_platforms();
-        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::pill(ui, "LIVE", true);
-                let s = elapsed.as_secs();
-                ui.label(RichText::new(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)).family(theme::bold()).size(15.0));
-                for (name, viewers, color) in &platforms {
-                    ui.add_space(6.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, *color);
-                    ui.label(RichText::new(viewers.map(|v| format!("{v}")).unwrap_or_else(|| "–".into())).strong()).on_hover_text(format!("Spectateurs {name}"));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let pct = lost as f32 * 100.0 / frames;
-                    let color = if pct > 1.0 { theme::DANGER } else if lost > 0 { theme::WARN } else { theme::MUTED };
-                    ui.label(RichText::new(format!("{lost} image(s) perdue(s) · {pct:.1} %")).color(color));
-                    ui.label(RichText::new(format!("{:.0} kb/s", rate)).color(theme::MUTED));
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 5)).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    theme::pill(ui, "LIVE", true);
+                    let s = elapsed.as_secs();
+                    ui.label(RichText::new(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)).family(theme::bold()).size(15.0));
+                    for (name, viewers, color) in &platforms {
+                        ui.add_space(6.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, *color);
+                        ui.label(RichText::new(viewers.map(|v| format!("{v}")).unwrap_or_else(|| "–".into())).strong())
+                            .on_hover_text(format!("Spectateurs {name}"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let pct = lost as f32 * 100.0 / frames;
+                        let color = if pct > 1.0 {
+                            theme::DANGER
+                        } else if lost > 0 {
+                            theme::WARN
+                        } else {
+                            theme::MUTED
+                        };
+                        ui.label(RichText::new(format!("{lost} image(s) perdue(s) · {pct:.1} %")).color(color));
+                        ui.label(RichText::new(format!("{:.0} kb/s", rate)).color(theme::MUTED));
+                    });
                 });
-            });
-        });
+            },
+        );
         ui.add_space(4.0);
     }
 
@@ -212,7 +224,9 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_width(460.0);
-                ui.label(RichText::new("Quelques questions pour tout régler en une minute. Tout reste modifiable ensuite dans les Paramètres.").color(theme::MUTED));
+                ui.label(
+                    RichText::new("Quelques questions pour tout régler en une minute. Tout reste modifiable ensuite dans les Paramètres.").color(theme::MUTED),
+                );
                 ui.add_space(8.0);
                 egui::Grid::new("assistant").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
                     ui.label("Que souhaitez-vous faire ?");

@@ -66,7 +66,9 @@ pub fn child_flags() -> u32 {
 /// au prix d'un peu de fluidité pour le jeu. Windows ne l'accorde qu'en administrateur.
 #[cfg(windows)]
 unsafe fn gpu_priority(process: windows::Win32::Foundation::HANDLE, name: &str, high: bool) {
-    use windows::Wdk::Graphics::Direct3D::{D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL, D3DKMTSetProcessSchedulingPriorityClass};
+    use windows::Wdk::Graphics::Direct3D::{
+        D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL, D3DKMTSetProcessSchedulingPriorityClass,
+    };
     let class = if high { D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH } else { D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL };
     let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(process, class) };
     match (high, status.is_ok()) {

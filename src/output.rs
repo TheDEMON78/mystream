@@ -165,7 +165,26 @@ fn video_args(enc: &str, kbps: u32, fps: u32, preset: &str, kick: bool) -> Vec<S
     let gop = (fps * 2).to_string();
     let mut a: Vec<&str> = match enc {
         // Image clé toutes les 2 s exactement (pas d'image clé en plus aux changements de scène).
-        "h264_nvenc" => vec!["-c:v", enc, "-preset", "p5", "-tune", "hq", "-rc", "cbr", "-multipass", "qres", "-spatial-aq", "1", "-bf", "2", "-no-scenecut", "1", "-profile:v", "high"],
+        "h264_nvenc" => vec![
+            "-c:v",
+            enc,
+            "-preset",
+            "p5",
+            "-tune",
+            "hq",
+            "-rc",
+            "cbr",
+            "-multipass",
+            "qres",
+            "-spatial-aq",
+            "1",
+            "-bf",
+            "2",
+            "-no-scenecut",
+            "1",
+            "-profile:v",
+            "high",
+        ],
         "h264_qsv" => vec!["-c:v", enc, "-preset", "medium", "-profile:v", "high"],
         "h264_amf" => vec!["-c:v", enc, "-usage", "transcoding", "-quality", "quality", "-rc", "cbr", "-profile:v", "high"],
         "h264_videotoolbox" => vec!["-c:v", enc, "-realtime", "1"],
@@ -286,18 +305,15 @@ impl Output {
         let listener = TcpListener::bind("127.0.0.1:0").context("port local pour le son")?;
         let port = listener.local_addr()?.port();
 
-        let mut args: Vec<String> = vec!["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1"].into_iter().map(String::from).collect();
+        let mut args: Vec<String> =
+            vec!["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1"].into_iter().map(String::from).collect();
         let size = format!("{width}x{height}");
         // Vidéo : connexion locale à grand tampon (le tuyau standard de Windows ne passe
         // que 4 Ko à la fois, soit des dizaines de milliers d'allers-retours par seconde en 1080p).
         let video_listener = TcpListener::bind("127.0.0.1:0").context("port local pour la vidéo")?;
         let video_url = format!("tcp://127.0.0.1:{}?recv_buffer_size=16777216", video_listener.local_addr()?.port());
         let rate = fps.to_string();
-        args.extend(
-            ["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate, "-i", &video_url]
-                .into_iter()
-                .map(String::from),
-        );
+        args.extend(["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate, "-i", &video_url].into_iter().map(String::from));
         let audio_url = format!("tcp://127.0.0.1:{port}");
         args.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", &audio_url].into_iter().map(String::from));
         args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
@@ -307,7 +323,13 @@ impl Output {
                 let mut multi = multi_target.unwrap_or_default();
                 let first = (!multi.is_empty()).then(|| multi.remove(0));
                 extra = multi;
-                args.extend(video_args(&encoder, first.as_ref().map(|f| f.0).unwrap_or(s.stream.video_bitrate), fps, &s.stream.preset, first.as_ref().is_some_and(|f| f.2)));
+                args.extend(video_args(
+                    &encoder,
+                    first.as_ref().map(|f| f.0).unwrap_or(s.stream.video_bitrate),
+                    fps,
+                    &s.stream.preset,
+                    first.as_ref().is_some_and(|f| f.2),
+                ));
                 match target.or(first.map(|f| f.1)) {
                     Some(url) => (url, None),
                     None => {
@@ -333,28 +355,27 @@ impl Output {
         };
         let ab = format!("{}k", if kind == Kind::Record { s.record.audio_bitrate } else { s.stream.audio_bitrate }.max(64));
         let webm = kind == Kind::Record && s.record.format == "webm";
-        let common: Vec<String> = 
-            [
-                "-pix_fmt",
-                if webm { "yuv420p" } else { "nv12" },
-                "-colorspace",
-                "bt709",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-color_range",
-                "tv",
-                "-c:a",
-                if webm { "libopus" } else { "aac" },
-                "-b:a",
-                &ab,
-                "-ar",
-                "48000",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let common: Vec<String> = [
+            "-pix_fmt",
+            if webm { "yuv420p" } else { "nv12" },
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-c:a",
+            if webm { "libopus" } else { "aac" },
+            "-b:a",
+            &ab,
+            "-ar",
+            "48000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         args.extend(common.iter().cloned());
         match kind {
             Kind::Stream => args.extend(["-flvflags", "no_duration_filesize", "-f", "flv"].into_iter().map(String::from)),

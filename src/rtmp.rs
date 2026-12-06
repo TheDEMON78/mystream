@@ -324,7 +324,9 @@ fn io_error(e: &std::io::Error, host: &str) -> String {
     match e.kind() {
         ConnectionRefused => format!("Connexion refusée par le serveur {host}."),
         TimedOut | WouldBlock => format!("Le serveur {host} ne répond pas (délai dépassé)."),
-        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof => "Connexion coupée par la plateforme : la clé de stream est probablement invalide.".into(),
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof => {
+            "Connexion coupée par la plateforme : la clé de stream est probablement invalide.".into()
+        }
         _ => format!("Erreur réseau : {e}"),
     }
 }
@@ -413,7 +415,10 @@ impl Publisher {
                     let _cmd_obj = decode(&mut b);
                     let info = decode(&mut b);
                     let describe = |info: &Option<Amf>| {
-                        info.as_ref().and_then(|i| i.get("description").and_then(Amf::str).or(i.get("code").and_then(Amf::str))).unwrap_or("refus sans explication").to_string()
+                        info.as_ref()
+                            .and_then(|i| i.get("description").and_then(Amf::str).or(i.get("code").and_then(Amf::str)))
+                            .unwrap_or("refus sans explication")
+                            .to_string()
                     };
                     match name.as_str() {
                         "_error" => return Err(format!("La plateforme a refusé : {}", describe(&info))),
@@ -586,7 +591,17 @@ fn ideal_send_backlog(sock: &TcpStream) -> Option<usize> {
     const SIO_IDEAL_SEND_BACKLOG_QUERY: u32 = 0x4004_747B;
     let (mut isb, mut ret) = (0u32, 0u32);
     let r = unsafe {
-        WSAIoctl(SOCKET(sock.as_raw_socket() as usize), SIO_IDEAL_SEND_BACKLOG_QUERY, None, 0, Some(&mut isb as *mut u32 as *mut core::ffi::c_void), 4, &mut ret, None, None)
+        WSAIoctl(
+            SOCKET(sock.as_raw_socket() as usize),
+            SIO_IDEAL_SEND_BACKLOG_QUERY,
+            None,
+            0,
+            Some(&mut isb as *mut u32 as *mut core::ffi::c_void),
+            4,
+            &mut ret,
+            None,
+            None,
+        )
     };
     (r == 0 && isb > 0).then_some(isb as usize)
 }

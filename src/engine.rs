@@ -197,7 +197,9 @@ impl Engine {
                         let items = shared.items.lock();
                         let mut tr = shared.transition.lock();
                         let (cw, ch) = (comp.width as f32, comp.height as f32);
-                        let blended = tr.as_mut().and_then(|run| if run.kind == TransitionKind::Stinger { blend_stinger(&items, run, cw, ch, &mut frames) } else { blend(&items, run, cw, ch) });
+                        let blended = tr.as_mut().and_then(|run| {
+                            if run.kind == TransitionKind::Stinger { blend_stinger(&items, run, cw, ch, &mut frames) } else { blend(&items, run, cw, ch) }
+                        });
                         if blended.is_none() {
                             *tr = None;
                         }

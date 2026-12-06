@@ -39,7 +39,8 @@ impl App {
             return;
         }
         let pw = (!r.password.is_empty()).then(|| r.password.clone());
-        match Remote::start(r.port, r.lan, pw) {
+        let ctx = self.egui_ctx.clone();
+        match Remote::start(r.port, r.lan, pw, move || ctx.request_repaint()) {
             Ok(server) => self.remote = Some(server),
             Err(e) => self.notify(format!("Contrôle à distance indisponible (port {} : {e}). Changez de port dans les paramètres.", r.port), true),
         }
@@ -294,14 +295,30 @@ impl App {
     pub(super) fn handle_remote(&mut self) {
         let Some(remote) = &self.remote else { return };
         let calls: Vec<_> = remote.calls.try_iter().collect();
+        let handled = !calls.is_empty();
         for c in calls {
             let res = self.call(&c.kind, &c.data);
             let _ = c.reply.send(res);
         }
+        let Some(remote) = &self.remote else { return };
+        // Aucun client : rien à comparer (pas d'allocations à chaque image).
+        if remote.clients() == 0 {
+            self.last_snapshot = Snapshot::default();
+            return;
+        }
+        // Comparaison au plus toutes les 50 ms, sauf juste après une commande
+        // (la touche du Stream Deck se met à jour aussitôt).
+        if !handled && self.last_events.elapsed() < std::time::Duration::from_millis(50) {
+            return;
+        }
+        self.last_events = std::time::Instant::now();
         let now = self.snapshot();
+        if now == self.last_snapshot {
+            return;
+        }
         let before = std::mem::replace(&mut self.last_snapshot, now.clone());
         let Some(remote) = &self.remote else { return };
-        if remote.clients() == 0 || before == Snapshot::default() {
+        if before == Snapshot::default() {
             return;
         }
         if before.scenes != now.scenes {

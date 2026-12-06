@@ -77,7 +77,11 @@ impl DestStatus {
         match self.state {
             State::Connecting => "Connexion…".into(),
             State::Live => {
-                let sent = if self.source_kbps > 0.0 { format!("{:.0} / {:.0} kb/s envoyés", self.kbps, self.source_kbps) } else { format!("{:.0} kb/s envoyés", self.kbps) };
+                let sent = if self.source_kbps > 0.0 {
+                    format!("{:.0} / {:.0} kb/s envoyés", self.kbps, self.source_kbps)
+                } else {
+                    format!("{:.0} kb/s envoyés", self.kbps)
+                };
                 if self.resyncs > 0 { format!("En direct · {sent} · {} image(s) sautée(s)", self.resyncs) } else { format!("En direct · {sent}") }
             }
             State::Retrying => {
@@ -173,7 +177,17 @@ impl Hub {
                 last_drop: None,
             }));
             let slot = Slot { status: status.clone(), retry: Arc::new(AtomicBool::new(false)) };
-            let relay = Relay { dest: d, rx, cache: cache.clone(), lost: lost.clone(), status, retry: slot.retry.clone(), stop: stop.clone(), tls_error: Default::default(), kbps };
+            let relay = Relay {
+                dest: d,
+                rx,
+                cache: cache.clone(),
+                lost: lost.clone(),
+                status,
+                retry: slot.retry.clone(),
+                stop: stop.clone(),
+                tls_error: Default::default(),
+                kbps,
+            };
             std::thread::spawn(move || relay.run());
             senders.push((tx, lost));
             slots.push(slot);
@@ -259,7 +273,13 @@ fn read_exact_or_end(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool>
 }
 
 /// Lit le FLV de l'encodeur balise par balise et le distribue.
-fn read_flv(listener: TcpListener, cache: &Mutex<Cache>, senders: &[(Sender<Tag>, Arc<AtomicBool>)], stop: &AtomicBool, kbps: &Mutex<f32>) -> std::io::Result<()> {
+fn read_flv(
+    listener: TcpListener,
+    cache: &Mutex<Cache>,
+    senders: &[(Sender<Tag>, Arc<AtomicBool>)],
+    stop: &AtomicBool,
+    kbps: &Mutex<f32>,
+) -> std::io::Result<()> {
     let mut window = (Instant::now(), 0usize);
     let (sock, _) = listener.accept()?;
     let mut r = BufReader::with_capacity(1 << 20, sock);
@@ -677,7 +697,6 @@ fn pump_tls(plain: TcpStream, host: &str, port: u16, kbps: u32) -> std::io::Resu
 mod tests {
     use super::*;
 
-
     #[test]
     fn balise_flv() {
         let t = Tag { kind: 9, ts: 0x0102_0304, data: Arc::from(vec![0x17u8, 1, 0, 0, 0]), key: true, at: Instant::now(), disposable: false };
@@ -710,9 +729,23 @@ mod essai {
                     .spawn()
                     .unwrap(),
             );
-            dests.push(Destination { platform: "custom".into(), name: format!("Local {i}"), server: format!("rtmp://127.0.0.1:{port}/app"), key: format!("cle{i}"), enabled: true, video_bitrate: 0 });
+            dests.push(Destination {
+                platform: "custom".into(),
+                name: format!("Local {i}"),
+                server: format!("rtmp://127.0.0.1:{port}/app"),
+                key: format!("cle{i}"),
+                enabled: true,
+                video_bitrate: 0,
+            });
         }
-        dests.push(Destination { platform: "custom".into(), name: "Mort".into(), server: "rtmp://127.0.0.1:19359/app".into(), key: "x".into(), enabled: true, video_bitrate: 0 });
+        dests.push(Destination {
+            platform: "custom".into(),
+            name: "Mort".into(),
+            server: "rtmp://127.0.0.1:19359/app".into(),
+            key: "x".into(),
+            enabled: true,
+            video_bitrate: 0,
+        });
         std::thread::sleep(Duration::from_millis(800));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -786,11 +819,19 @@ mod essai_rtmps {
             .unwrap();
         std::thread::sleep(Duration::from_millis(500));
         // Terminaison TLS devant le serveur RTMP (FFmpeg ne sait pas recevoir en rtmps).
-        let _tls = std::process::Command::new("python3").arg(format!("{dir}/tlsterm.py")).arg(format!("{dir}/c.pem")).arg(format!("{dir}/k.pem")).spawn().unwrap();
+        let _tls =
+            std::process::Command::new("python3").arg(format!("{dir}/tlsterm.py")).arg(format!("{dir}/c.pem")).arg(format!("{dir}/k.pem")).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(800));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "kick".into(), name: String::new(), server: "rtmps://localhost:19443".into(), key: "secret".into(), enabled: true, video_bitrate: 0 };
+        let d = Destination {
+            platform: "kick".into(),
+            name: String::new(),
+            server: "rtmps://localhost:19443".into(),
+            key: "secret".into(),
+            enabled: true,
+            video_bitrate: 0,
+        };
         assert_eq!(d.url(), "rtmps://localhost:19443/app/secret");
         let hub = Hub::start(listener, vec![d], 6000);
         let mut enc = crate::output::ffmpeg_command()
@@ -835,7 +876,14 @@ mod essai_reconnexion {
         std::thread::sleep(Duration::from_millis(600));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19361/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
+        let d = Destination {
+            platform: "custom".into(),
+            name: "Local".into(),
+            server: "rtmp://127.0.0.1:19361/app".into(),
+            key: "k".into(),
+            enabled: true,
+            video_bitrate: 0,
+        };
         let hub = Hub::start(listener, vec![d], 6000);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
@@ -859,7 +907,8 @@ mod essai_reconnexion {
         assert_eq!(st.reconnects, 1);
         enc.wait().unwrap();
         let _ = s2.wait();
-        let probe = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&out2).output().unwrap();
+        let probe =
+            std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&out2).output().unwrap();
         let dur: f32 = String::from_utf8_lossy(&probe.stdout).trim().parse().unwrap_or(0.0);
         eprintln!("reçu après reconnexion : {dur} s");
         assert!(dur > 6.0);
@@ -887,7 +936,14 @@ mod essai_qualite {
         std::thread::sleep(Duration::from_millis(600));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "custom".into(), name: "Local".into(), server: "rtmp://127.0.0.1:19371/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
+        let d = Destination {
+            platform: "custom".into(),
+            name: "Local".into(),
+            server: "rtmp://127.0.0.1:19371/app".into(),
+            key: "k".into(),
+            enabled: true,
+            video_bitrate: 0,
+        };
         let hub = Hub::start(listener, vec![d], 6000);
         // Même flux envoyé au relais et gardé en fichier pour comparer.
         let mut enc = crate::output::ffmpeg_command()
@@ -904,7 +960,11 @@ mod essai_qualite {
         let _ = server.wait();
         eprintln!("{:?}", hub.statuses()[0]);
         let count = |f: &std::path::Path, stream: &str| {
-            let o = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=dts_time,flags", "-of", "csv=p=0"]).arg(f).output().unwrap();
+            let o = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=dts_time,flags", "-of", "csv=p=0"])
+                .arg(f)
+                .output()
+                .unwrap();
             String::from_utf8_lossy(&o.stdout).lines().map(|l| l.split(',').next().unwrap_or("0").parse::<f64>().unwrap_or(-1.0)).collect::<Vec<_>>()
         };
         for s in ["v", "a"] {
@@ -940,11 +1000,37 @@ mod essai_lent {
         std::thread::sleep(Duration::from_millis(300));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let d = Destination { platform: "custom".into(), name: "Lent".into(), server: "rtmp://127.0.0.1:19391/app".into(), key: "k".into(), enabled: true, video_bitrate: 0 };
+        let d = Destination {
+            platform: "custom".into(),
+            name: "Lent".into(),
+            server: "rtmp://127.0.0.1:19391/app".into(),
+            key: "k".into(),
+            enabled: true,
+            video_bitrate: 0,
+        };
         let hub = Hub::start(listener, vec![d], 6000);
         let mut enc = crate::output::ffmpeg_command()
             .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-f", "lavfi", "-i", "sine=f=440:r=48000"])
-            .args(["-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "6000k", "-c:a", "aac", "-f", "flv"])
+            .args([
+                "-t",
+                "20",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-b:v",
+                "6000k",
+                "-maxrate",
+                "6000k",
+                "-bufsize",
+                "6000k",
+                "-c:a",
+                "aac",
+                "-f",
+                "flv",
+            ])
             .arg(format!("tcp://127.0.0.1:{port}"))
             .spawn()
             .unwrap();
@@ -954,7 +1040,10 @@ mod essai_lent {
         hub.kill();
         let _ = server.wait();
         let count = |s: &str| {
-            let o = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", s, "-show_entries", "packet=dts_time", "-of", "csv=p=0", &out]).output().unwrap();
+            let o = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", s, "-show_entries", "packet=dts_time", "-of", "csv=p=0", &out])
+                .output()
+                .unwrap();
             let v: Vec<f64> = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
             v
         };

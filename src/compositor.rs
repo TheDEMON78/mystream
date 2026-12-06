@@ -511,7 +511,13 @@ impl Compositor {
     /// Compose une image (et l'aperçu du mode studio s'il est fourni). Avec `readback`,
     /// convertit l'image à l'antenne en NV12 et lance sa relecture ; renvoie
     /// l'image NV12 la plus récente déjà relue, s'il y en a une.
-    pub fn render(&mut self, program: &[DrawItem], studio: Option<&[DrawItem]>, frames: &HashMap<u64, Arc<Frame>>, readback: bool) -> Option<std::sync::Arc<Vec<u8>>> {
+    pub fn render(
+        &mut self,
+        program: &[DrawItem],
+        studio: Option<&[DrawItem]>,
+        frames: &HashMap<u64, Arc<Frame>>,
+        readback: bool,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
         for item in program.iter().chain(studio.unwrap_or(&[])) {
             if let Some(f) = frames.get(&item.source) {
                 self.upload(item.source, f);

@@ -24,6 +24,9 @@ pub struct Call {
     pub reply: Sender<Result<Value, (u16, String)>>,
 }
 
+/// Réveille l'interface pour qu'elle traite une requête sans attendre sa prochaine image.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Remote {
     pub calls: Receiver<Call>,
     clients: Arc<Mutex<Vec<Sender<Value>>>>,
@@ -59,7 +62,8 @@ fn expected_auth(password: &str, salt: &str, challenge: &str) -> String {
 }
 
 impl Remote {
-    pub fn start(port: u16, lan: bool, password: Option<String>) -> std::io::Result<Self> {
+    pub fn start(port: u16, lan: bool, password: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
+        let wake: Wake = Arc::new(wake);
         let addr = if lan { "0.0.0.0" } else { "127.0.0.1" };
         let listener = TcpListener::bind((addr, port))?;
         listener.set_nonblocking(true)?;
@@ -71,9 +75,9 @@ impl Remote {
             while !s2.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (tx, c3, s3, pw) = (tx.clone(), c2.clone(), s2.clone(), password.clone());
-                        std::thread::spawn(move || {
-                            if let Err(e) = serve(stream, tx, c3, s3, pw) {
+                        let (tx, c3, s3, pw, wk) = (tx.clone(), c2.clone(), s2.clone(), password.clone(), wake.clone());
+                        let _ = std::thread::Builder::new().name("obs-websocket-client".into()).spawn(move || {
+                            if let Err(e) = serve(stream, tx, c3, s3, pw, wk) {
                                 log::info!("Client obs-websocket déconnecté : {e}");
                             }
                         });
@@ -113,8 +117,10 @@ fn serve(
     clients: Arc<Mutex<Vec<Sender<Value>>>>,
     stop: Arc<AtomicBool>,
     password: Option<String>,
+    wake: Wake,
 ) -> Result<(), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
     let mut msgpack = false;
     let mut ws = tungstenite::accept_hdr(stream, |req: &Request, mut res: Response| {
         // Sous-protocole demandé par le client (obs-websocket-js en Node demande MessagePack).
@@ -131,7 +137,6 @@ fn serve(
         Ok(res)
     })
     .map_err(|e| e.to_string())?;
-    ws.get_mut().set_read_timeout(Some(Duration::from_millis(50))).map_err(|e| e.to_string())?;
 
     let salt = random_token(32);
     let challenge = random_token(32);
@@ -142,15 +147,39 @@ fn serve(
     send(&mut ws, msgpack, &json!({ "op": 0, "d": hello })).map_err(|e| e.to_string())?;
 
     let (etx, erx) = unbounded::<Value>();
+    // À la déconnexion, le client est retiré de la liste aussitôt.
+    struct Leave(Arc<Mutex<Vec<Sender<Value>>>>, Sender<Value>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            self.0.lock().retain(|t| !t.same_channel(&self.1));
+        }
+    }
+    let _leave = Leave(clients.clone(), etx.clone());
     let mut identified = false;
+    // Requêtes reçues à la suite (ex. plusieurs touches, état au démarrage) :
+    // transmises ensemble à l'interface, traitées dans la même image.
+    let mut queued: Vec<Value> = Vec::new();
+    let flush = |ws: &mut WebSocket<TcpStream>, queued: &mut Vec<Value>| -> Result<(), String> {
+        for res in requests(&calls, &wake, queued) {
+            send(ws, msgpack, &json!({ "op": 7, "d": res })).map_err(|e| e.to_string())?;
+        }
+        queued.clear();
+        Ok(())
+    };
     while !stop.load(Ordering::Relaxed) {
         // Événements à transmettre.
         while let Ok(ev) = erx.try_recv() {
             send(&mut ws, msgpack, &ev).map_err(|e| e.to_string())?;
         }
+        // Attente courte s'il y a des requêtes en attente (on regarde juste si d'autres suivent).
+        let wait = if queued.is_empty() { 50 } else { 1 };
+        let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(wait)));
         let msg = match ws.read() {
             Ok(m) => m,
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                flush(&mut ws, &mut queued)?;
+                continue;
+            }
             Err(e) => return Err(e.to_string()),
         };
         let v: Value = match &msg {
@@ -160,6 +189,16 @@ fn serve(
             _ => continue,
         };
         let op = v["op"].as_u64().unwrap_or(99);
+        if op == 6 && identified && queued.len() < 64 {
+            queued.push(v["d"].clone());
+            continue;
+        }
+        // Autre message : les requêtes précédentes passent d'abord (ordre conservé).
+        flush(&mut ws, &mut queued)?;
+        if op == 6 && identified {
+            queued.push(v["d"].clone());
+            continue;
+        }
         let d = &v["d"];
         match op {
             // Identify / Reidentify
@@ -175,19 +214,16 @@ fn serve(
                             return Err("mot de passe incorrect".into());
                         }
                     }
+                    if !identified {
+                        clients.lock().push(etx.clone());
+                    }
                     identified = true;
-                    clients.lock().push(etx.clone());
                 }
                 send(&mut ws, msgpack, &json!({ "op": 2, "d": { "negotiatedRpcVersion": 1 } })).map_err(|e| e.to_string())?;
             }
-            // Request
-            6 if identified => {
-                let res = request(&calls, d);
-                send(&mut ws, msgpack, &json!({ "op": 7, "d": res })).map_err(|e| e.to_string())?;
-            }
             // RequestBatch
             8 if identified => {
-                let results: Vec<Value> = d["requests"].as_array().map(|a| a.iter().map(|r| request(&calls, r)).collect()).unwrap_or_default();
+                let results = d["requests"].as_array().map(|a| requests(&calls, &wake, a)).unwrap_or_default();
                 send(&mut ws, msgpack, &json!({ "op": 9, "d": { "requestId": d["requestId"], "results": results } })).map_err(|e| e.to_string())?;
             }
             _ => {}
@@ -196,22 +232,37 @@ fn serve(
     Ok(())
 }
 
-fn request(calls: &Sender<Call>, d: &Value) -> Value {
-    let kind = d["requestType"].as_str().unwrap_or("").to_string();
-    let (rtx, rrx) = crossbeam_channel::bounded(1);
-    let _ = calls.send(Call { kind: kind.clone(), data: d["requestData"].clone(), reply: rtx });
-    let result = rrx.recv_timeout(Duration::from_secs(5)).unwrap_or(Err((702, "MyStream ne répond pas".into())));
-    let mut out = json!({ "requestType": kind, "requestId": d["requestId"] });
-    match result {
-        Ok(data) => {
-            out["requestStatus"] = json!({ "result": true, "code": 100 });
-            if !data.is_null() {
-                out["responseData"] = data;
+/// Transmet les requêtes à l'interface d'un coup (traitées dans la même image),
+/// puis attend les réponses dans l'ordre.
+fn requests(calls: &Sender<Call>, wake: &Wake, list: &[Value]) -> Vec<Value> {
+    let pending: Vec<_> = list
+        .iter()
+        .map(|d| {
+            let kind = d["requestType"].as_str().unwrap_or("").to_string();
+            let (rtx, rrx) = crossbeam_channel::bounded(1);
+            let _ = calls.send(Call { kind: kind.clone(), data: d["requestData"].clone(), reply: rtx });
+            (kind, d["requestId"].clone(), rrx)
+        })
+        .collect();
+    wake();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    pending
+        .into_iter()
+        .map(|(kind, id, rrx)| {
+            let result = rrx.recv_deadline(deadline).unwrap_or(Err((702, "MyStream ne répond pas".into())));
+            let mut out = json!({ "requestType": kind, "requestId": id });
+            match result {
+                Ok(data) => {
+                    out["requestStatus"] = json!({ "result": true, "code": 100 });
+                    if !data.is_null() {
+                        out["responseData"] = data;
+                    }
+                }
+                Err((code, comment)) => out["requestStatus"] = json!({ "result": false, "code": code, "comment": comment }),
             }
-        }
-        Err((code, comment)) => out["requestStatus"] = json!({ "result": false, "code": code, "comment": comment }),
-    }
-    out
+            out
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -229,7 +280,7 @@ mod serveur {
     #[test]
     #[ignore]
     fn serveur_seul() {
-        let r = super::Remote::start(4461, false, Some("abc".into())).unwrap();
+        let r = super::Remote::start(4461, false, Some("abc".into()), || {}).unwrap();
         let t = std::time::Instant::now();
         while t.elapsed().as_secs() < 8 {
             while let Ok(c) = r.calls.try_recv() {

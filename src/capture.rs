@@ -124,18 +124,9 @@ impl Runtime {
                 }
                 Err(e) => status.fail(format!("Image illisible ({path}) : {e}")),
             },
-            SourceKind::Text { text, size, rgba, background, mono, font, bold, italic, align, outline, outline_color, outline_size } => slot.set(render_text(
-                text,
-                *size,
-                *rgba,
-                *background,
-                *mono,
-                font,
-                *bold,
-                *italic,
-                align,
-                outline.then_some((*outline_color, *outline_size)),
-            )),
+            SourceKind::Text { text, size, rgba, background, mono, font, bold, italic, align, outline, outline_color, outline_size } => {
+                slot.set(render_text(text, *size, *rgba, *background, *mono, font, *bold, *italic, align, outline.then_some((*outline_color, *outline_size))))
+            }
             SourceKind::Media { path, looping } => start_media(path.clone(), *looping, slot.clone(), status.clone(), track),
             SourceKind::Camera { device, width, height, fps: cam_fps } => start_camera(device.clone(), *width, *height, *cam_fps, slot.clone(), status.clone()),
             SourceKind::Display { monitor, audio } => {
@@ -269,7 +260,8 @@ fn render_text(
     use std::sync::OnceLock;
     static MONO: OnceLock<fontdue::Font> = OnceLock::new();
     let fonts = crate::overlay::fonts(font);
-    let monospace = MONO.get_or_init(|| fontdue::Font::from_bytes(epaint_default_fonts::HACK_REGULAR, fontdue::FontSettings::default()).expect("police intégrée"));
+    let monospace =
+        MONO.get_or_init(|| fontdue::Font::from_bytes(epaint_default_fonts::HACK_REGULAR, fontdue::FontSettings::default()).expect("police intégrée"));
     let font = if mono {
         monospace
     } else if bold {
@@ -397,7 +389,12 @@ fn probe(path: &str) -> (Option<(u32, u32)>, bool, String, f64) {
         .filter(|(w, h)| *w > 0 && *h > 0);
     // Codec vidéo : les WebM avec transparence doivent être lus par libvpx (le décodeur
     // intégré de FFmpeg ignore la couche alpha).
-    let codec = text.lines().find(|l| l.contains("Video:")).and_then(|l| l.split("Video:").nth(1)).map(|c| c.trim().split([' ', ',']).next().unwrap_or("").to_string()).unwrap_or_default();
+    let codec = text
+        .lines()
+        .find(|l| l.contains("Video:"))
+        .and_then(|l| l.split("Video:").nth(1))
+        .map(|c| c.trim().split([' ', ',']).next().unwrap_or("").to_string())
+        .unwrap_or_default();
     let alpha = text.contains("alpha_mode") || text.contains("ALPHA_MODE");
     // Fréquence d'images (« 30 fps », « 29.97 fps », sinon « 30 tbr »).
     let rate = |unit: &str| {
@@ -539,7 +536,8 @@ fn start_camera(device: String, w: u32, h: u32, fps: u32, slot: Slot, status: Ar
             } else {
                 cmd.args(["-f", "v4l2"]).args(mode).args(["-i", &device]);
             }
-            let child = cmd.args(["-vf", &scale, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+            let child =
+                cmd.args(["-vf", &scale, "-pix_fmt", "rgba", "-f", "rawvideo", "-"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
             let mut c = match child {
                 Ok(c) => c,
                 Err(e) => return status.fail(format!("FFmpeg introuvable : {e}")),
@@ -662,7 +660,10 @@ mod platform {
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
         let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         let mut frame = RECT::default();
-        unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as *mut core::ffi::c_void, std::mem::size_of::<RECT>() as u32) }.ok()?;
+        unsafe {
+            DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as *mut core::ffi::c_void, std::mem::size_of::<RECT>() as u32)
+        }
+        .ok()?;
         let mut client = RECT::default();
         unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
         let mut origin = POINT { x: 0, y: 0 };
@@ -745,7 +746,14 @@ mod platform {
         }
     }
 
-    fn settings<T: TryInto<GraphicsCaptureItemType>>(item: T, cursor: bool, fps: u32, slot: Slot, status: Arc<Status>, client_of: Option<isize>) -> Settings<Flags, T> {
+    fn settings<T: TryInto<GraphicsCaptureItemType>>(
+        item: T,
+        cursor: bool,
+        fps: u32,
+        slot: Slot,
+        status: Arc<Status>,
+        client_of: Option<isize>,
+    ) -> Settings<Flags, T> {
         Settings::new(
             item,
             if cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor },
@@ -778,7 +786,15 @@ mod platform {
         pub cursor: bool,
     }
 
-    fn capture_window(window: Window, fps: u32, slot: &Slot, status: &Arc<Status>, premultiplied: bool, opts: WindowOptions, alive: impl Fn() -> bool) -> Result<(), String> {
+    fn capture_window(
+        window: Window,
+        fps: u32,
+        slot: &Slot,
+        status: &Arc<Status>,
+        premultiplied: bool,
+        opts: WindowOptions,
+        alive: impl Fn() -> bool,
+    ) -> Result<(), String> {
         let sub = Arc::new(Status::default());
         sub.premultiplied.store(premultiplied, Ordering::Relaxed);
         let hwnd = HWND(window.as_raw_hwnd());
@@ -914,7 +930,11 @@ mod platform {
                 let audio = track.as_ref().map(|t| process_audio(pid, status.clone(), t.clone()));
                 // Une autre application passe en plein écran : on la capture à la place.
                 let other = move || !matches!(fullscreen_foreground(), Some((h, _)) if h != hwnd);
-                let r = if screen { capture_game_screen(hwnd, fps, &slot, &status) } else { capture_window(window, fps, &slot, &status, false, WindowOptions { client_area: true, cursor: false }, other) };
+                let r = if screen {
+                    capture_game_screen(hwnd, fps, &slot, &status)
+                } else {
+                    capture_window(window, fps, &slot, &status, false, WindowOptions { client_area: true, cursor: false }, other)
+                };
                 if let Err(e) = r {
                     status.fail(format!("Capture du jeu impossible : {e}"));
                     std::thread::sleep(Duration::from_secs(2));
@@ -1100,7 +1120,15 @@ mod platform {
         });
     }
 
-    pub fn start_window(target: super::WindowTarget, _client_area: bool, _cursor: bool, _fps: u32, _slot: Slot, status: Arc<Status>, _track: Option<Arc<Track>>) {
+    pub fn start_window(
+        target: super::WindowTarget,
+        _client_area: bool,
+        _cursor: bool,
+        _fps: u32,
+        _slot: Slot,
+        status: Arc<Status>,
+        _track: Option<Arc<Track>>,
+    ) {
         let title = target.title;
         status.fail(format!("Capture de fenêtre (« {title} ») disponible sous Windows uniquement"));
     }
@@ -1155,7 +1183,8 @@ mod essai_fenetres {
 
     #[test]
     fn retrouve_la_fenetre_comme_obs() {
-        let t = WindowTarget { title: "Rocket League (64-bit, DX11, Cooked)".into(), class: "LaunchUnrealUWindowsClient".into(), exe: "RocketLeague.exe".into() };
+        let t =
+            WindowTarget { title: "Rocket League (64-bit, DX11, Cooked)".into(), class: "LaunchUnrealUWindowsClient".into(), exe: "RocketLeague.exe".into() };
         // Titre changé : même programme, retrouvé.
         assert!(t.rating("Rocket League", "LaunchUnrealUWindowsClient", "RocketLeague.exe").is_some());
         // Titre exact et même programme : le meilleur.

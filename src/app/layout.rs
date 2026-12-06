@@ -95,7 +95,11 @@ impl App {
                     if ui.button(if side { "Mettre dans la rangée du bas" } else { "Mettre dans la colonne de droite" }).clicked() {
                         l.bottom.retain(|d| d != k);
                         l.side.retain(|d| d != k);
-                        if side { l.bottom.push(k.into()) } else { l.side.push(k.into()) }
+                        if side {
+                            l.bottom.push(k.into())
+                        } else {
+                            l.side.push(k.into())
+                        }
                         changed = true;
                     }
                     let list = if side { &mut l.side } else { &mut l.bottom };

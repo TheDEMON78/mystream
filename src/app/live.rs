@@ -38,7 +38,8 @@ fn rgb(c: [u8; 3]) -> Color32 {
 fn web_image(ui: &mut egui::Ui, url: &str, h: f32, hover: &str) -> bool {
     match emote_bytes(url) {
         Some(b) => {
-            ui.add(egui::Image::from_bytes(format!("bytes://{url}"), egui::load::Bytes::Shared(b)).fit_to_exact_size(vec2(h * 4.0, h)).max_height(h)).on_hover_text(hover);
+            ui.add(egui::Image::from_bytes(format!("bytes://{url}"), egui::load::Bytes::Shared(b)).fit_to_exact_size(vec2(h * 4.0, h)).max_height(h))
+                .on_hover_text(hover);
             true
         }
         None => false,
@@ -419,7 +420,11 @@ impl App {
                             }
                             ui.label(RichText::new(&i.category).small().color(theme::MUTED));
                         } else {
-                            ui.label(RichText::new(if accounts { "compte non connecté (Paramètres > Multistream)" } else { "non connecté dans Restream" }).small().color(theme::MUTED));
+                            ui.label(
+                                RichText::new(if accounts { "compte non connecté (Paramètres > Multistream)" } else { "non connecté dans Restream" })
+                                    .small()
+                                    .color(theme::MUTED),
+                            );
                         }
                     });
                     if let Some(e) = &i.error {

@@ -5,6 +5,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accounts;
 mod app;
 mod audio;
 mod capture;
@@ -14,13 +15,12 @@ mod engine;
 mod model;
 mod obs_import;
 mod output;
+mod overlay;
 mod perf;
 mod relay;
-mod rtmp;
-mod accounts;
-mod overlay;
 mod remote;
 mod restream;
+mod rtmp;
 mod theme;
 mod update;
 
