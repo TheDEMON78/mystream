@@ -90,6 +90,34 @@ fn main() -> eframe::Result {
     // La carte graphique la plus puissante (la même que le jeu sur un PC portable).
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.power_preference = wgpu::PowerPreference::HighPerformance;
+        // Captures laissées sur la carte graphique (comme OBS) : il faut Direct3D 12,
+        // le moteur qui sait ouvrir les images partagées par la capture de Windows.
+        if cfg!(windows) && gpu_capture_wanted() {
+            setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
+                let rank = |a: &wgpu::Adapter| {
+                    let i = a.get_info();
+                    (i.backend != wgpu::Backend::Dx12) as u8 * 2 + (i.device_type != wgpu::DeviceType::DiscreteGpu) as u8
+                };
+                adapters
+                    .iter()
+                    .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+                    .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                    .min_by_key(|a| rank(a))
+                    .cloned()
+                    .ok_or_else(|| "aucune carte graphique compatible".to_string())
+            }));
+        }
     }
     eframe::run_native("MyStream", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}
+
+/// Réglage « capture sur la carte graphique », lu avant d'ouvrir la fenêtre (le moteur
+/// graphique est choisi au lancement). Activé par défaut.
+fn gpu_capture_wanted() -> bool {
+    let path = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).join("MyStream-natif").join("projet.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["settings"]["gpu_capture"].as_bool())
+        .unwrap_or(true)
 }

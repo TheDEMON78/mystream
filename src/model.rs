@@ -291,6 +291,9 @@ pub struct Settings {
     pub priority: String,
     /// Priorité haute sur la carte graphique (seulement en administrateur).
     pub gpu_priority: bool,
+    /// Captures d'écran, de fenêtre et de jeu laissées sur la carte graphique (comme OBS) :
+    /// MyStream dessine alors avec Direct3D 12. Pris en compte au prochain lancement.
+    pub gpu_capture: bool,
     /// Disposition des docks, barre « En direct », assistant.
     pub ui: UiSettings,
 }
@@ -402,6 +405,7 @@ impl Default for Settings {
             preview_fps: 0,
             priority: "above".into(),
             gpu_priority: false,
+            gpu_capture: true,
             ui: UiSettings::default(),
         }
     }

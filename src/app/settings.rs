@@ -202,6 +202,7 @@ impl App {
                 d.preview_fps = def.preview_fps;
                 d.priority = def.priority;
                 d.gpu_priority = def.gpu_priority;
+                d.gpu_capture = def.gpu_capture;
             }
             Tab::Audio => {
                 d.audio.mic_device = def.audio.mic_device;
@@ -355,7 +356,11 @@ impl App {
         if (&self.draft.priority, self.draft.gpu_priority) != (&self.project.settings.priority, self.project.settings.gpu_priority) {
             crate::perf::apply(&self.draft.priority, self.draft.gpu_priority);
         }
+        let gpu_capture_changed = self.draft.gpu_capture != s.gpu_capture;
         self.project.settings = self.draft.clone();
+        if gpu_capture_changed && !self.apply_gpu_capture() {
+            self.notify("Capture sur la carte graphique : redémarrez MyStream pour l'activer.", false);
+        }
         // Volumes et filtres : ceux du mixeur ; micro et son du bureau : ceux de l'onglet Audio.
         let (mic_device, desktop_audio) = (self.draft.audio.mic_device.clone(), self.draft.audio.desktop_audio);
         self.project.settings.audio = audio;
@@ -409,7 +414,10 @@ impl App {
             });
             ui.end_row();
         });
-        hint(ui, "Seulement l'aperçu dans MyStream : le live et l'enregistrement gardent leur cadence. Moins d'images dans l'aperçu = plus de carte graphique pour le live, donc un live plus fluide pour les spectateurs.");
+        hint(
+            ui,
+            "Seulement l'aperçu dans MyStream : le live et l'enregistrement gardent leur cadence. Moins d'images dans l'aperçu = plus de carte graphique pour le live, donc un live plus fluide pour les spectateurs.",
+        );
         ui.checkbox(&mut self.draft.minimize_to_tray, "Réduire dans la zone de notification (près de l'horloge)");
         section(ui, "Priorité");
         grid(ui, "priorite", |ui| {
@@ -426,6 +434,11 @@ impl App {
         hint(ui, "S'applique aussi à l'encodage (FFmpeg), sans dépasser « supérieure à la normale ».");
         ui.checkbox(&mut self.draft.gpu_priority, "Priorité haute sur la carte graphique (live fluide quand le jeu sature la carte)");
         hint(ui, "Le jeu peut perdre quelques images par seconde. Windows ne l'accorde que si MyStream est lancé en administrateur, comme OBS.");
+        ui.checkbox(&mut self.draft.gpu_capture, "Captures d'écran, de fenêtre et de jeu sur la carte graphique (comme OBS)");
+        hint(
+            ui,
+            "L'image capturée ne fait plus d'aller-retour par le processeur : moins de processeur et de mémoire utilisés, live plus fluide en jeu. Décochez en cas de souci d'affichage (activation au prochain lancement).",
+        );
         section(ui, "Mises à jour");
         ui.checkbox(&mut self.draft.auto_update, "Installer automatiquement les mises à jour");
         hint(

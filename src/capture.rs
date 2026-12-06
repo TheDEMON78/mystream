@@ -23,13 +23,39 @@ pub struct Frame {
     pub data: Vec<u8>,
     /// Numéro croissant : le compositeur ne renvoie l'image à la carte graphique que si elle a changé.
     pub seq: u64,
+    /// Image restée sur la carte graphique (capture Windows) : `data` est alors vide.
+    pub gpu: Option<Arc<GpuTex>>,
 }
 
 impl Frame {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
-        Self { width, height, data, seq: next_seq() }
+        Self { width, height, data, seq: next_seq(), gpu: None }
     }
 }
+
+/// Texture partagée entre la capture de Windows et le compositeur, sans passer
+/// par le processeur (comme OBS). Le handle reste ouvert tant qu'une image s'y réfère.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct GpuTex {
+    /// Handle NT de la texture partagée (Direct3D 11 → Direct3D 12).
+    pub handle: isize,
+    /// Identifiant unique de la texture (le compositeur garde la sienne ouverte).
+    pub id: u64,
+    /// Format : true = BGRA, false = RGBA.
+    pub bgra: bool,
+}
+
+#[cfg(windows)]
+impl Drop for GpuTex {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(self.handle as *mut core::ffi::c_void)) };
+    }
+}
+
+/// Partage des images sur la carte graphique : actif si le réglage est coché et que
+/// MyStream dessine avec Direct3D 12. Coupé tout seul si le compositeur n'arrive
+/// pas à ouvrir une image partagée (retour à l'ancienne méthode).
+pub static GPU_SHARE: AtomicBool = AtomicBool::new(false);
 
 /// Dernière image d'une source, partagée entre la capture et le compositeur.
 #[derive(Clone, Default)]
@@ -359,6 +385,9 @@ fn render_text(
     Frame::new(w as u32, h as u32, data)
 }
 
+#[cfg(windows)]
+mod mfcam;
+
 /* FFmpeg : média et caméra ------------------------------------------------ */
 
 fn ffmpeg() -> Command {
@@ -485,6 +514,14 @@ fn start_media(path: String, looping: bool, slot: Slot, status: Arc<Status>, tra
 
 /// Caméras disponibles (DirectShow sous Windows, V4L2 sous Linux).
 pub fn cameras() -> Vec<String> {
+    // Windows : liste de Media Foundation (mêmes noms que DirectShow), FFmpeg en secours.
+    #[cfg(windows)]
+    {
+        let list = mfcam::names();
+        if !list.is_empty() {
+            return list;
+        }
+    }
     if cfg!(windows) {
         let out = ffmpeg().args(["-list_devices", "true", "-f", "dshow", "-i", "dummy"]).stdout(Stdio::null()).stderr(Stdio::piped()).output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
@@ -507,6 +544,16 @@ pub fn cameras() -> Vec<String> {
 
 fn start_camera(device: String, w: u32, h: u32, fps: u32, slot: Slot, status: Arc<Status>) {
     std::thread::spawn(move || {
+        // Windows : caméra lue directement (Media Foundation), comme OBS. FFmpeg seulement
+        // si Windows ne sait pas l'ouvrir.
+        #[cfg(windows)]
+        match mfcam::run(&device, w, h, fps, &slot, &status) {
+            Ok(()) => return,
+            Err((true, e)) => {
+                return status.fail(format!("Caméra « {device} » : {e}. Fermez les autres logiciels qui l'utilisent, ou choisissez une autre résolution."));
+            }
+            Err((false, e)) => log::info!("Caméra « {device} » : Windows ne l'ouvre pas ({e}), passage par FFmpeg"),
+        }
         // Réglage « Par défaut » (0) : le mode de la caméra, mis en 1920 × 1080 (bandes noires si besoin).
         let default = w == 0;
         let (w, h) = if default { (1920, 1080) } else { (w.max(2), h.max(2)) };
@@ -647,6 +694,8 @@ mod platform {
         slot: Slot,
         status: Arc<Status>,
         scratch: Vec<u8>,
+        /// Textures partagées avec le compositeur (l'image ne quitte pas la carte graphique).
+        ring: Option<gpu::Ring>,
         client_of: Option<isize>,
         /// Intérieur de la fenêtre, recalculé deux fois par seconde (appel au gestionnaire de fenêtres).
         area: Option<(Instant, (u32, u32, u32, u32))>,
@@ -694,7 +743,7 @@ mod platform {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, scratch: Vec::new(), client_of: ctx.flags.2, area: None })
+            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, scratch: Vec::new(), ring: None, client_of: ctx.flags.2, area: None })
         }
 
         fn on_frame_arrived(&mut self, frame: &mut WcFrame, control: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -717,8 +766,24 @@ mod platform {
                     a
                 }
             };
-            let mut data = self.read(frame, area)?;
             let (width, height) = (area.2, area.3);
+            // Image laissée sur la carte graphique : copie de texture à texture, rien vers le processeur.
+            // (Pas pour le navigateur : ses couleurs sont prémultipliées, corrigées par le processeur.)
+            if super::GPU_SHARE.load(Ordering::Relaxed) && !self.status.premultiplied.load(Ordering::Relaxed) {
+                match gpu::copy(&mut self.ring, frame, area) {
+                    Ok(tex) => {
+                        self.slot.set(Frame { width, height, data: Vec::new(), seq: next_seq(), gpu: Some(tex) });
+                        self.status.frame();
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        log::warn!("Capture sur la carte graphique impossible ({e}) : retour à la copie par le processeur");
+                        self.ring = None;
+                        super::GPU_SHARE.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+            let mut data = self.read(frame, area)?;
             if self.status.premultiplied.load(Ordering::Relaxed) {
                 for p in data.chunks_exact_mut(4) {
                     let a = p[3] as u32;
@@ -736,6 +801,102 @@ mod platform {
 
         fn on_closed(&mut self) -> Result<(), Self::Error> {
             Ok(())
+        }
+    }
+
+    /// Copie de l'image capturée dans des textures partagées avec le compositeur.
+    mod gpu {
+        use super::super::GpuTex;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::{GENERIC_ALL, HANDLE};
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::IDXGIResource1;
+        use windows::core::Interface;
+        use windows_capture::frame::Frame as WcFrame;
+
+        /// Nombre de textures : le compositeur lit l'une pendant que la capture écrit la suivante.
+        const COUNT: usize = 4;
+
+        pub struct Ring {
+            size: (u32, u32),
+            format: DXGI_FORMAT,
+            textures: Vec<ID3D11Texture2D>,
+            shared: Vec<Arc<GpuTex>>,
+            query: ID3D11Query,
+            next: usize,
+        }
+
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        fn create(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT) -> Result<Ring, String> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32,
+            };
+            let bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM;
+            let mut textures = Vec::new();
+            let mut shared = Vec::new();
+            for _ in 0..COUNT {
+                let mut t: Option<ID3D11Texture2D> = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.map_err(|e| format!("texture partagée : {e}"))?;
+                let t = t.ok_or("texture partagée")?;
+                let res: IDXGIResource1 = t.cast().map_err(|e| e.to_string())?;
+                let handle: HANDLE = unsafe { res.CreateSharedHandle(None, GENERIC_ALL.0, None) }.map_err(|e| format!("partage : {e}"))?;
+                shared.push(Arc::new(GpuTex { handle: handle.0 as isize, id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), bgra }));
+                textures.push(t);
+            }
+            let qdesc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut query: Option<ID3D11Query> = None;
+            unsafe { device.CreateQuery(&qdesc, Some(&mut query)) }.map_err(|e| e.to_string())?;
+            Ok(Ring { size: (w, h), format, textures, shared, query: query.ok_or("requête")?, next: 0 })
+        }
+
+        /// Copie la zone `area` de l'image dans la texture partagée suivante et attend la fin
+        /// de la copie (quelques dixièmes de milliseconde) avant de la donner au compositeur.
+        pub fn copy(ring: &mut Option<Ring>, frame: &mut WcFrame, area: (u32, u32, u32, u32)) -> Result<Arc<GpuTex>, String> {
+            let (x, y, w, h) = area;
+            let format = frame.desc().Format;
+            if format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM {
+                return Err(format!("format {format:?} non pris en charge"));
+            }
+            if ring.as_ref().is_none_or(|r| r.size != (w, h) || r.format != format) {
+                *ring = None;
+                *ring = Some(create(frame.device(), w, h, format)?);
+            }
+            let r = ring.as_mut().unwrap();
+            let i = r.next;
+            r.next = (r.next + 1) % COUNT;
+            let ctx = frame.device_context();
+            let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+            unsafe {
+                ctx.CopySubresourceRegion(&r.textures[i], 0, 0, 0, 0, frame.as_raw_texture(), 0, Some(&bx));
+                ctx.End(&r.query);
+                ctx.Flush();
+            }
+            // Fin de la copie : le compositeur (autre moteur Direct3D) peut lire la texture.
+            let start = std::time::Instant::now();
+            loop {
+                let mut done = windows::core::BOOL(0);
+                let _ =
+                    unsafe { ctx.GetData(&r.query, Some(&mut done as *mut _ as *mut core::ffi::c_void), std::mem::size_of::<windows::core::BOOL>() as u32, 0) };
+                if done.as_bool() {
+                    break;
+                }
+                if start.elapsed() > std::time::Duration::from_millis(50) {
+                    break; // carte très chargée : l'image est donnée quand même
+                }
+                std::thread::yield_now();
+            }
+            Ok(r.shared[i].clone())
         }
     }
 

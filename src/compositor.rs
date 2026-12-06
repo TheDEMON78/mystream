@@ -139,6 +139,16 @@ struct SourceTexture {
     width: u32,
     height: u32,
     seq: u64,
+    /// Texture remplie par le processeur (sinon : texture partagée avec la capture).
+    cpu: bool,
+}
+
+/// Textures partagées par une capture, ouvertes une fois puis réutilisées.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+struct SharedSource {
+    size: (u32, u32),
+    by_id: HashMap<u64, (wgpu::Texture, wgpu::BindGroup)>,
 }
 
 const FREE: u8 = 0;
@@ -177,6 +187,7 @@ pub struct Compositor {
     params: wgpu::Buffer,
     params_bind: wgpu::BindGroup,
     sources: HashMap<u64, SourceTexture>,
+    shared: HashMap<u64, SharedSource>,
     vertices: wgpu::Buffer,
     readbacks: Vec<Readback>,
     in_flight: VecDeque<usize>,
@@ -369,6 +380,7 @@ impl Compositor {
             params,
             params_bind,
             sources: HashMap::new(),
+            shared: HashMap::new(),
             vertices,
             readbacks,
             in_flight: VecDeque::new(),
@@ -390,11 +402,18 @@ impl Compositor {
 
     /// Envoie la dernière image d'une source à la carte graphique, si elle a changé.
     fn upload(&mut self, id: u64, frame: &Frame) {
+        if let Some(g) = &frame.gpu {
+            #[cfg(windows)]
+            self.upload_shared(id, frame, g);
+            #[cfg(not(windows))]
+            let _ = g;
+            return;
+        }
         // Image vide (fenêtre capturée réduite ou en cours de redimensionnement) : rien à envoyer.
         if frame.width == 0 || frame.height == 0 || frame.data.len() < (frame.width * frame.height * 4) as usize {
             return;
         }
-        let stale = self.sources.get(&id).map(|s| s.width != frame.width || s.height != frame.height).unwrap_or(true);
+        let stale = self.sources.get(&id).map(|s| !s.cpu || s.width != frame.width || s.height != frame.height).unwrap_or(true);
         if stale {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("source"),
@@ -415,7 +434,7 @@ impl Compositor {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.sources.insert(id, SourceTexture { texture, bind, width: frame.width, height: frame.height, seq: 0 });
+            self.sources.insert(id, SourceTexture { texture, bind, width: frame.width, height: frame.height, seq: 0, cpu: true });
         }
         let src = self.sources.get_mut(&id).unwrap();
         if src.seq == frame.seq {
@@ -433,6 +452,43 @@ impl Compositor {
     /// Oublie les textures des sources qui ne sont plus utilisées.
     pub fn retain(&mut self, alive: impl Fn(u64) -> bool) {
         self.sources.retain(|id, _| alive(*id));
+        self.shared.retain(|id, _| alive(*id));
+    }
+
+    /// Image restée sur la carte graphique : la texture partagée par la capture est
+    /// dessinée directement (ouverte une seule fois), sans aucune copie.
+    #[cfg(windows)]
+    fn upload_shared(&mut self, id: u64, frame: &Frame, g: &crate::capture::GpuTex) {
+        let size = (frame.width, frame.height);
+        let entry = self.shared.entry(id).or_default();
+        if entry.size != size || entry.by_id.len() > 8 {
+            entry.by_id.clear();
+            entry.size = size;
+        }
+        if !entry.by_id.contains_key(&g.id) {
+            match open_shared(&self.device, g, frame.width, frame.height) {
+                Ok(texture) => {
+                    let view = texture.create_view(&Default::default());
+                    let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("source partagée"),
+                        layout: &self.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        ],
+                    });
+                    entry.by_id.insert(g.id, (texture, bind));
+                }
+                Err(e) => {
+                    // Les captures repassent par le processeur dès leur prochaine image.
+                    log::warn!("Image partagée illisible ({e}) : captures par le processeur");
+                    crate::capture::GPU_SHARE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        let (texture, bind) = entry.by_id[&g.id].clone();
+        self.sources.insert(id, SourceTexture { texture, bind, width: frame.width, height: frame.height, seq: frame.seq, cpu: false });
     }
 
     /// Prépare les sommets et paramètres d'une liste ; renvoie les dessins (source, n° de quad).
@@ -629,4 +685,32 @@ impl Compositor {
         }
         arc
     }
+}
+
+/// Ouvre dans Direct3D 12 (le moteur de MyStream) une texture partagée par la capture de Windows.
+#[cfg(windows)]
+fn open_shared(device: &wgpu::Device, g: &crate::capture::GpuTex, width: u32, height: u32) -> Result<wgpu::Texture, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    let format = if g.bgra { wgpu::TextureFormat::Bgra8Unorm } else { wgpu::TextureFormat::Rgba8Unorm };
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let hal_texture = {
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.ok_or("MyStream ne dessine pas avec Direct3D 12")?;
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { hal.raw_device().OpenSharedHandle(HANDLE(g.handle as *mut core::ffi::c_void), &mut res) }.map_err(|e| e.to_string())?;
+        let res = res.ok_or("texture vide")?;
+        unsafe { wgpu::hal::dx12::Device::texture_from_raw(res, format, wgpu::TextureDimension::D2, size, 1, 1) }
+    };
+    let desc = wgpu::TextureDescriptor {
+        label: Some("capture partagée"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    // Lue seulement par les shaders : état « ressource » (promotion implicite depuis l'état commun).
+    Ok(unsafe { device.create_texture_from_hal::<wgpu::hal::api::Dx12>(hal_texture, &desc, wgpu::TextureUses::RESOURCE) })
 }

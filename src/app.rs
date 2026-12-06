@@ -176,6 +176,7 @@ impl App {
             transform_open: false,
         };
         app.start_engine(&cc.egui_ctx);
+        app.apply_gpu_capture();
         crate::update::fix_shortcuts();
         crate::update::sync_installed_version();
         crate::perf::apply(&app.project.settings.priority, app.project.settings.gpu_priority);
@@ -194,6 +195,22 @@ impl App {
     }
 
     /// (Re)crée le compositeur à la taille et la cadence des paramètres.
+    /// Captures sur la carte graphique : seulement si MyStream dessine avec Direct3D 12.
+    /// Renvoie faux si le réglage est coché mais demande un redémarrage.
+    pub(crate) fn apply_gpu_capture(&self) -> bool {
+        let info = self.render_state.adapter.get_info();
+        let dx12 = info.backend == wgpu::Backend::Dx12;
+        let on = cfg!(windows) && self.project.settings.gpu_capture && dx12;
+        crate::capture::GPU_SHARE.store(on, std::sync::atomic::Ordering::Relaxed);
+        log::info!(
+            "Carte graphique : {} ({:?}) ; captures {}",
+            info.name,
+            info.backend,
+            if on { "sur la carte graphique (sans copie)" } else { "copiées par le processeur" }
+        );
+        !(cfg!(windows) && self.project.settings.gpu_capture && !dx12)
+    }
+
     fn start_engine(&mut self, ctx: &egui::Context) {
         self.engine = None; // arrête l'ancien fil de rendu
         let s = &self.project.settings;
