@@ -247,9 +247,11 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size(size)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                // Taille posée par le contenu (avec « fixed_size », la barre de titre
+                // s'arrêtait avant le bord droit de la fenêtre).
+                ui.set_width(size.x);
                 let body_h = size.y - 48.0;
                 let tabs_w = 170.0;
                 ui.allocate_ui_with_layout(vec2(size.x, body_h), egui::Layout::left_to_right(egui::Align::Min), |ui| {
