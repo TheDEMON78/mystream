@@ -1,6 +1,6 @@
 {
   "Name": "MyStream",
-  "Version": "1.0.0.0",
+  "Version": "1.0.1.0",
   "Author": "BloopStudio",
   "Description": "Pilotez MyStream depuis le Stream Deck : scènes, micro et sources audio, sources affichées ou masquées, streaming, enregistrement et transition du mode studio.",
   "Category": "MyStream",

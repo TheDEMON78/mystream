@@ -24,16 +24,35 @@ let sd = null; // WebSocket vers le Stream Deck
 let pluginUUID = null;
 let globals = { ...DEFAULTS };
 const keys = new Map(); // context → { action, settings }
+// Dernier état et titre envoyés à chaque touche : rien n'est renvoyé s'il n'a pas changé
+// (le Stream Deck redessine la touche à chaque envoi).
+const shown = new Map(); // context → { state, title }
 
 /* Échanges avec le Stream Deck ---------------------------------------------- */
 
 function sdSend(event, context, payload) {
   if (sd && sd.readyState === WebSocket.OPEN) sd.send(JSON.stringify({ event, context, ...(payload !== undefined ? { payload } : {}) }));
 }
-const setState = (ctx, state) => sdSend('setState', ctx, { state });
-const setTitle = (ctx, title) => sdSend('setTitle', ctx, { title, target: 0 });
+function seen(ctx) {
+  if (!shown.has(ctx)) shown.set(ctx, {});
+  return shown.get(ctx);
+}
+function setState(ctx, state) {
+  const s = seen(ctx);
+  if (s.state === state) return;
+  s.state = state;
+  sdSend('setState', ctx, { state });
+}
+function setTitle(ctx, title) {
+  const s = seen(ctx);
+  if (s.title === title) return;
+  s.title = title;
+  sdSend('setTitle', ctx, { title, target: 0 });
+}
 const showAlert = (ctx) => sdSend('showAlert', ctx);
-const toPI = (ctx, action, payload) => sd.send(JSON.stringify({ event: 'sendToPropertyInspector', action, context: ctx, payload }));
+const toPI = (ctx, action, payload) => {
+  if (sd && sd.readyState === WebSocket.OPEN) sd.send(JSON.stringify({ event: 'sendToPropertyInspector', action, context: ctx, payload }));
+};
 
 // Point d'entrée appelé par le Stream Deck.
 // eslint-disable-next-line no-unused-vars
@@ -44,6 +63,8 @@ function connectElgatoStreamDeckSocket(port, uuid, registerEvent) {
     sd.send(JSON.stringify({ event: registerEvent, uuid }));
     sd.send(JSON.stringify({ event: 'getGlobalSettings', context: uuid }));
   };
+  // Le Stream Deck oublie l'affichage envoyé s'il redémarre : tout sera renvoyé.
+  sd.onclose = () => shown.clear();
   sd.onmessage = (e) => onStreamDeck(JSON.parse(e.data));
 }
 
@@ -58,10 +79,12 @@ async function onStreamDeck(msg) {
     }
     case 'willAppear':
       keys.set(context, { action, settings: payload.settings || {} });
+      shown.delete(context); // nouvelle page ou profil : la touche est à redessiner
       refreshKey(context);
       break;
     case 'willDisappear':
       keys.delete(context);
+      shown.delete(context);
       break;
     case 'didReceiveSettings':
       if (keys.has(context)) keys.get(context).settings = payload.settings || {};
@@ -89,6 +112,7 @@ const obs = {
   ready: false,
   error: 'Connexion à MyStream…',
   pending: new Map(),
+  loading: new Map(), // lectures en cours (une seule par source, même pour plusieurs touches)
   seq: 0,
   retry: null,
   state: { program: null, scenes: [], studio: false, mic: null, muted: new Map(), stream: null, record: null, items: new Map() },
@@ -161,10 +185,19 @@ const obs = {
     s.record = { active: record.outputActive, since: Date.now() - (record.outputDuration || 0) };
     s.muted.clear();
     s.items.clear();
+    // Toutes les touches en même temps (une seule lecture par source).
+    const loads = [];
     for (const { action, settings } of keys.values()) {
-      if (action === ACTIONS.mute) await this.loadMute(settings).catch(() => {});
-      if (action === ACTIONS.source) await this.loadItem(settings).catch(() => {});
+      if (action === ACTIONS.mute) loads.push(this.loadMute(settings).catch(() => {}));
+      if (action === ACTIONS.source) loads.push(this.loadItem(settings).catch(() => {}));
     }
+    await Promise.all(loads);
+  },
+
+  /** Évite de relire plusieurs fois la même chose en même temps. */
+  once(key, load) {
+    if (!this.loading.has(key)) this.loading.set(key, load().finally(() => this.loading.delete(key)));
+    return this.loading.get(key);
   },
 
   /** Source audio d'une touche « Couper le son » : celle choisie, sinon le micro. */
@@ -175,15 +208,20 @@ const obs = {
   async loadMute(settings) {
     const input = this.inputOf(settings);
     if (!input) return;
-    const r = await this.request('GetInputMute', { inputName: input });
-    this.state.muted.set(input, r.inputMuted);
+    await this.once(`mute\n${input}`, async () => {
+      const r = await this.request('GetInputMute', { inputName: input });
+      this.state.muted.set(input, r.inputMuted);
+    });
   },
 
   async loadItem(settings) {
     if (!settings.scene || !settings.source) return;
-    const { sceneItemId } = await this.request('GetSceneItemId', { sceneName: settings.scene, sourceName: settings.source });
-    const r = await this.request('GetSceneItemEnabled', { sceneName: settings.scene, sceneItemId });
-    this.state.items.set(`${settings.scene}\n${settings.source}`, { id: sceneItemId, enabled: r.sceneItemEnabled });
+    const key = `${settings.scene}\n${settings.source}`;
+    await this.once(`item\n${key}`, async () => {
+      const { sceneItemId } = await this.request('GetSceneItemId', { sceneName: settings.scene, sourceName: settings.source });
+      const r = await this.request('GetSceneItemEnabled', { sceneName: settings.scene, sceneItemId });
+      this.state.items.set(key, { id: sceneItemId, enabled: r.sceneItemEnabled });
+    });
   },
 
   onEvent(type, d) {
@@ -270,9 +308,14 @@ function refreshAll() {
   for (const ctx of keys.keys()) refreshKey(ctx);
 }
 
-// Durée du live et de l'enregistrement sur les touches, mise à jour chaque seconde.
+// Durée du live et de l'enregistrement sur les touches, mise à jour chaque seconde
+// (seulement pendant le live ou l'enregistrement).
 setInterval(() => {
-  for (const [ctx, { action }] of keys) if (action === ACTIONS.stream || action === ACTIONS.record) refreshKey(ctx);
+  if (!obs.ready) return;
+  const { stream, record } = obs.state;
+  for (const [ctx, { action }] of keys) {
+    if ((action === ACTIONS.stream && stream && stream.active) || (action === ACTIONS.record && record && record.active)) refreshKey(ctx);
+  }
 }, 1000);
 
 async function press(ctx, action, settings) {
@@ -291,9 +334,19 @@ async function press(ctx, action, settings) {
     }
     case ACTIONS.source: {
       if (!settings.scene || !settings.source) throw new Error('Aucune source choisie.');
-      await obs.loadItem(settings);
-      const item = obs.state.items.get(`${settings.scene}\n${settings.source}`);
-      await obs.request('SetSceneItemEnabled', { sceneName: settings.scene, sceneItemId: item.id, sceneItemEnabled: !item.enabled });
+      const key = `${settings.scene}\n${settings.source}`;
+      // État déjà connu (tenu à jour par les événements) : un seul aller-retour.
+      if (!obs.state.items.has(key)) await obs.loadItem(settings);
+      let item = obs.state.items.get(key);
+      try {
+        await obs.request('SetSceneItemEnabled', { sceneName: settings.scene, sceneItemId: item.id, sceneItemEnabled: !item.enabled });
+      } catch {
+        // Source supprimée puis recréée entre-temps : on relit et on réessaie.
+        obs.state.items.delete(key);
+        await obs.loadItem(settings);
+        item = obs.state.items.get(key);
+        await obs.request('SetSceneItemEnabled', { sceneName: settings.scene, sceneItemId: item.id, sceneItemEnabled: !item.enabled });
+      }
       item.enabled = !item.enabled;
       break;
     }
@@ -309,7 +362,8 @@ async function press(ctx, action, settings) {
       break;
     default:
   }
-  refreshKey(ctx);
+  // Toutes les touches (ex. deux touches sur la même source) ; seules celles qui changent sont renvoyées.
+  refreshAll();
 }
 
 /* Fenêtre de réglages de la touche (Property Inspector) -------------------------------- */
@@ -321,13 +375,13 @@ async function onInspector(ctx, action, payload) {
   }
   if (payload.cmd !== 'lists') return;
   if (!obs.ready) return toPI(ctx, action, { connected: false, error: obs.error });
-  const [scenes, inputs] = await Promise.all([obs.request('GetSceneList'), obs.request('GetInputList')]);
-  let sources = [];
-  if (payload.scene) {
-    const list = await obs.request('GetSceneItemList', { sceneName: payload.scene }).catch(() => ({ sceneItems: [] }));
-    sources = list.sceneItems.map((i) => i.sourceName);
-  }
-  const special = await obs.request('GetSpecialInputs').catch(() => ({}));
+  const [scenes, inputs, list, special] = await Promise.all([
+    obs.request('GetSceneList'),
+    obs.request('GetInputList'),
+    payload.scene ? obs.request('GetSceneItemList', { sceneName: payload.scene }).catch(() => ({ sceneItems: [] })) : { sceneItems: [] },
+    obs.request('GetSpecialInputs').catch(() => ({})),
+  ]);
+  const sources = list.sceneItems.map((i) => i.sourceName);
   toPI(ctx, action, {
     connected: true,
     scenes: scenes.scenes.map((s) => s.sceneName).reverse(),
