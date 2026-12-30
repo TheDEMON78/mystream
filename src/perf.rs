@@ -114,11 +114,56 @@ pub fn boost_child(_child: &std::process::Child) {
     }
 }
 
-/// Fils du rendu et du mixeur : priorité la plus haute, pour garder la cadence en jeu.
+/// Fil du rendu : priorité la plus haute, et inscrit au planificateur multimédia de
+/// Windows (MMCSS, tâche « Capture ») pour garder la cadence quand le jeu prend tout.
 pub fn boost_thread() {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    media_thread(Media::Capture);
+}
+
+/// Tâches du planificateur multimédia de Windows (MMCSS), comme les logiciels audio et vidéo.
+#[derive(Clone, Copy, Debug)]
+pub enum Media {
+    /// Mixage du son : la catégorie la plus haute (prévue pour l'audio professionnel).
+    ProAudio,
+    /// Rendu, capture, envoi des images à l'encodeur.
+    Capture,
+    /// Envoi du live vers les plateformes.
+    Distribution,
+}
+
+/// Inscrit le fil courant au planificateur multimédia de Windows : Windows lui garde
+/// du temps processeur et une priorité « échéance média » (pas de bridage), même quand
+/// le jeu sature le processeur, tout en laissant une part réservée aux autres
+/// programmes. Rien en priorité « normale » (le jeu passe en premier). Sans droits
+/// administrateur ; l'inscription s'arrête avec le fil.
+pub fn media_thread(task: Media) {
+    if LEVEL.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{AVRT_PRIORITY_HIGH, AVRT_PRIORITY_NORMAL, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority};
+        use windows::core::w;
+        let name = match task {
+            Media::ProAudio => w!("Pro Audio"),
+            Media::Capture => w!("Capture"),
+            Media::Distribution => w!("Distribution"),
+        };
+        let mut index = 0u32;
+        match AvSetMmThreadCharacteristicsW(name, &mut index) {
+            Ok(h) => {
+                // Priorité haute dans la tâche seulement au niveau « Haute ».
+                let p = if LEVEL.load(Ordering::Relaxed) >= 2 { AVRT_PRIORITY_HIGH } else { AVRT_PRIORITY_NORMAL };
+                let _ = AvSetMmThreadPriority(h, p);
+            }
+            Err(e) => log::info!("Planificateur multimédia ({task:?}) refusé : {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = task;
 }

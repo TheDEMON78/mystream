@@ -188,7 +188,10 @@ impl Hub {
                 tls_error: Default::default(),
                 kbps,
             };
-            std::thread::spawn(move || relay.run());
+            std::thread::spawn(move || {
+                crate::perf::media_thread(crate::perf::Media::Distribution);
+                relay.run()
+            });
             senders.push((tx, lost));
             slots.push(slot);
         }
@@ -196,6 +199,7 @@ impl Hub {
         let source_kbps = Arc::new(Mutex::new(0.0f32));
         let src2 = source_kbps.clone();
         std::thread::spawn(move || {
+            crate::perf::media_thread(crate::perf::Media::Distribution);
             if let Err(e) = read_flv(listener, &cache, &senders, &stop2, &src2) {
                 log::warn!("Multistream : flux interrompu ({e})");
             }

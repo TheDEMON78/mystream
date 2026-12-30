@@ -696,6 +696,8 @@ mod platform {
         scratch: Vec<u8>,
         /// Textures partagées avec le compositeur (l'image ne quitte pas la carte graphique).
         ring: Option<gpu::Ring>,
+        /// Fil de capture déjà inscrit au planificateur multimédia de Windows.
+        media: bool,
         client_of: Option<isize>,
         /// Intérieur de la fenêtre, recalculé deux fois par seconde (appel au gestionnaire de fenêtres).
         area: Option<(Instant, (u32, u32, u32, u32))>,
@@ -743,10 +745,15 @@ mod platform {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, scratch: Vec::new(), ring: None, client_of: ctx.flags.2, area: None })
+            Ok(Self { slot: ctx.flags.0, status: ctx.flags.1, scratch: Vec::new(), ring: None, media: false, client_of: ctx.flags.2, area: None })
         }
 
         fn on_frame_arrived(&mut self, frame: &mut WcFrame, control: InternalCaptureControl) -> Result<(), Self::Error> {
+            if !self.media {
+                // Fil créé par la capture de Windows : inscrit à sa première image.
+                crate::perf::media_thread(crate::perf::Media::Capture);
+                self.media = true;
+            }
             if self.status.stopped() {
                 control.stop();
                 return Ok(());

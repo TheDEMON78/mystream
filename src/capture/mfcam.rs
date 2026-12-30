@@ -140,6 +140,7 @@ fn open(device: &str, want_w: u32, want_h: u32, want_fps: u32) -> Result<(IMFSou
 /// prend alors le relais) ; `Err((true, …))` : elle s'est arrêtée en cours de route.
 pub fn run(device: &str, want_w: u32, want_h: u32, want_fps: u32, slot: &Slot, status: &Arc<Status>) -> Result<(), (bool, String)> {
     let (reader, sw, sh, mode) = open(device, want_w, want_h, want_fps).map_err(|e| (false, e))?;
+    crate::perf::media_thread(crate::perf::Media::Capture);
     let default = want_w == 0;
     let (ow, oh) = if default { (1920, 1080) } else { (want_w.max(2), want_h.max(2)) };
     // Taille de l'image dans le cadre demandé (proportions conservées) : redimensionnée par la carte graphique.

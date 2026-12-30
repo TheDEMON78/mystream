@@ -406,6 +406,7 @@ impl Output {
         let (video_tx, video_rx) = bounded::<(u64, Arc<Vec<u8>>)>(6);
         let st = stats.clone();
         std::thread::spawn(move || {
+            crate::perf::media_thread(crate::perf::Media::Capture);
             // FFmpeg se connecte en quelques instants ; s'il s'arrête avant, on abandonne.
             let _ = video_listener.set_nonblocking(true);
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -446,6 +447,7 @@ impl Output {
         let audio_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = audio_stop.clone();
         std::thread::spawn(move || {
+            crate::perf::media_thread(crate::perf::Media::ProAudio);
             let _ = listener.set_nonblocking(false);
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
